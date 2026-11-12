@@ -277,6 +277,14 @@ static unsigned quietSince, askedAt, noticeFrom, noticeUntil;
 static int  askedOnce, judgedGeneration = -1;
 
 void update_tick(unsigned nowMs, int quiet) {
+#ifdef __ANDROID__
+  // NOTHING TO ANNOUNCE ON ANDROID. The releases are webOS packages, and the APK
+  // carries no NV_APP_VERSION ("dev"), so every release compared as newer and
+  // the home said "Nuvio x is available" on every launch, for a file it cannot
+  // install. Settings › About › Updates still lists the notes.
+  (void)nowMs; (void)quiet;
+  return;
+#endif
   if (!tickStarted) {
     char *seen = data_read(UPD_SEEN_FILE);
     tickStarted = 1;
@@ -554,9 +562,11 @@ int update_install(int i) {
   const UpdateRelease *r = update_item(i);
   pthread_t t;
   Job *job;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
+  // The package is an .ipk and the installer is webOS's: on Android it would
+  // download and then fail at luna-send, which is not there.
   if (r) {
-    snprintf(installError, sizeof installError, "Updates install on the TV only.");
+    snprintf(installError, sizeof installError, "Updates install on the LG TV only.");
     installState = UPI_FAILED;
   }
   return 0;

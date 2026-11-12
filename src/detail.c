@@ -1594,7 +1594,14 @@ void detail_event(const SDL_Event *e) {
   if (exiting) return;
   if (e->type == SDL_KEYDOWN) {
     SDL_Keycode ka = e->key.keysym.sym;
-    if (ka == SDLK_UP || ka == SDLK_DOWN || ka == SDLK_LEFT || ka == SDLK_RIGHT) follow = 1;
+    // BACK TOO. It is a key like the arrows, and the one that most needs the
+    // scroll: back to the hero is level 0 with targetY 0. With `follow` left
+    // cleared by the pointer (resting on an episode row, which it usually is after
+    // the player closes) the scroll held the episode page while the sections faded
+    // out under it — leaving the backdrop alone on screen, the hero a page above.
+    if (ka == SDLK_UP || ka == SDLK_DOWN || ka == SDLK_LEFT || ka == SDLK_RIGHT ||
+        ka == SDLK_ESCAPE || ka == SDLK_AC_BACK || ka == SDLK_BACKSPACE ||
+        ka == SDLK_DELETE) follow = 1;
   }
 
   // THE SEASON LIST eats the events while it is expanded. It is a listbox over the

@@ -2271,9 +2271,11 @@ void player_update(float dt, Uint32 now) {
   // `barFocus` counts here now. The resting button has NO circle any more (the web
   // app's is `background: transparent` until focus), so this spring is the only
   // thing drawing it — and without the guard, moving UP to the bar left the button's
-  // white puck lit behind a bar that also claimed to have focus.
+  // white puck lit behind a bar that also claimed to have focus. `cardFocus`
+  // counts for the same reason: pointing at the Up next card (or UP onto it) left
+  // the last button's puck and label lit underneath it.
   for (int i = 0; i < PLR_NBTNS; i++) {
-    float target = (visible && !barFocus && button == i) ? 1.0f : 0.0f;
+    float target = (visible && !barFocus && !cardFocus && button == i) ? 1.0f : 0.0f;
     focusB[i] = anim_spring(focusB[i], target, dt,
                          target > focusB[i] ? NV_SPRING_FOCUS : NV_SPRING_BLUR);
   }
