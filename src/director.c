@@ -132,7 +132,7 @@ static void *fetch(void *arg) {
                          CAT_BACKDROP_HERO_W, camHero);
             }
             if (t[0]) {
-              if (z && z + 5 < sizeof known) { memcpy(known + z, " \xc2\xb7 ", 4); z += 4; }
+              if (z && z + 5 < sizeof known) { memcpy(known + z, " / ", 4); z += 4; }
               size_t l = strlen(t); if (z + l + 1 >= sizeof known) break;
               memcpy(known + z, t, l); z += l; known[z] = 0; n++;
             }
@@ -174,8 +174,8 @@ static void *fetch(void *arg) {
     if (birth[0]) disc_date_long(birth, date, sizeof date);
     snprintf(f->meta, sizeof f->meta, "Director");
     z = strlen(f->meta);
-    if (date[0]) z += snprintf(f->meta + z, sizeof f->meta - z, " \xc2\xb7 Born in %s", date);
-    if (place[0] && z < sizeof f->meta) snprintf(f->meta + z, sizeof f->meta - z, " \xc2\xb7 %s", place);
+    if (date[0]) z += snprintf(f->meta + z, sizeof f->meta - z, " / Born in %s", date);
+    if (place[0] && z < sizeof f->meta) snprintf(f->meta + z, sizeof f->meta - z, " / %s", place);
   }
   f->state = 2;
   f->attempts = 0;

@@ -1,6 +1,7 @@
 // The app's own reading of an embedded subtitle track, the network and GL left
 // out: mkv.c finds each frame from the Cues' positions, embsub_text.c turns the
-// frames into cues, spu.c decodes a VobSub picture.
+// frames into cues, spu.c decodes a VobSub picture, pgs.c a run of PGS display
+// sets.
 //
 // tests/fixtures/ass.mkv is ffmpeg's mux of 16 s of black video, silent audio
 // and one ASS track of four lines — the second a \pos sign that overlaps the
@@ -8,6 +9,7 @@
 #include "mkv.h"
 #include "embsub.h"
 #include "spu.h"
+#include "pgs.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -138,9 +140,87 @@ static void vobsub(void) {
   assert(!spu_parse(pkt, 20, &f));
 }
 
+// One PGS segment: type, 16-bit length, data.
+static int seg(unsigned char *o, int type, const unsigned char *d, int n) {
+  o[0] = (unsigned char)type; o[1] = (unsigned char)(n >> 8); o[2] = (unsigned char)n;
+  memcpy(o + 3, d, (size_t)n);
+  return 3 + n;
+}
+
+// A composition: 1920x1080, `state` (0x80 epoch start, 0 normal), palette 0,
+// `nObj` objects (0 or 1: object 0 at 100,900), `paletteOnly` the update flag.
+static int pcsSeg(unsigned char *o, int state, int nObj, int paletteOnly) {
+  unsigned char d[19] = { 0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x01, 0, 0, 0, 0,
+                          0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x03, 0x84 };
+  d[7] = (unsigned char)state; d[8] = paletteOnly ? 0x80 : 0; d[10] = (unsigned char)nObj;
+  return seg(o, 0x16, d, nObj ? 19 : 11);
+}
+
+// Palette 0 with entry 1 = (y, cr, cb, alpha).
+static int pdsSeg(unsigned char *o, int y, int cr, int cb, int a) {
+  unsigned char d[7] = { 0, 0, 1, 0, 0, 0, 0 };
+  d[3] = (unsigned char)y; d[4] = (unsigned char)cr; d[5] = (unsigned char)cb; d[6] = (unsigned char)a;
+  return seg(o, 0x14, d, 7);
+}
+
+static void pgs(void) {
+  // Object 0, 4x2: line one four single pixels of colour 1, line two a run of
+  // four of colour 1 (0x00 0x84 0x01), each line ended by 0x00 0x00.
+  static const unsigned char rle[] = { 1, 1, 1, 1, 0, 0, 0, 0x84, 1, 0, 0 };
+  unsigned char ods[11 + sizeof rle] = { 0x00, 0x00, 0x00, 0xC0, 0, 0, 4 + sizeof rle, 0, 4, 0, 2 };
+  unsigned char set[256], endSeg[3];
+  PgsFrame f;
+  Pgs *d = pgs_new();
+  int n;
+  memcpy(ods + 11, rle, sizeof rle);
+  seg(endSeg, 0x80, NULL, 0);
+
+  // An epoch start with a white, opaque object.
+  n = pcsSeg(set, 0x80, 1, 0);
+  n += pdsSeg(set + n, 235, 128, 128, 255);
+  n += seg(set + n, 0x15, ods, (int)sizeof ods);
+  memcpy(set + n, endSeg, 3); n += 3;
+  assert(pgs_decode(d, set, n, &f) == 1);
+  assert(f.screenW == 1920 && f.screenH == 1080 && f.n == 1);
+  assert(f.obj[0].x == 100 && f.obj[0].y == 900 && f.obj[0].w == 4 && f.obj[0].h == 2);
+  assert(f.obj[0].rgba[0] == 255 && f.obj[0].rgba[1] == 255 && f.obj[0].rgba[3] == 255);
+  assert(f.obj[0].rgba[4 * 7 + 3] == 255);           // the run reached the last pixel
+  pgs_frame_free(&f);
+
+  // A palette-only update: the same object, now half-transparent red.
+  n = pcsSeg(set, 0, 1, 1);
+  n += pdsSeg(set + n, 81, 240, 90, 128);
+  memcpy(set + n, endSeg, 3); n += 3;
+  assert(pgs_decode(d, set, n, &f) == 1 && f.n == 1);
+  assert(f.obj[0].rgba[0] > 240 && f.obj[0].rgba[1] < 40 && f.obj[0].rgba[2] < 20 && f.obj[0].rgba[3] == 128);
+  pgs_frame_free(&f);
+
+  // An empty composition is a real answer: clear the screen.
+  n = pcsSeg(set, 0, 0, 0);
+  memcpy(set + n, endSeg, 3); n += 3;
+  assert(pgs_decode(d, set, n, &f) == 1 && f.n == 0);
+
+  // A new epoch that places object 0 without sending it: nothing to draw, and
+  // NOT a clear.
+  n = pcsSeg(set, 0x80, 1, 0);
+  memcpy(set + n, endSeg, 3); n += 3;
+  assert(pgs_decode(d, set, n, &f) == 0);
+
+  // Truncated, no END: nothing, and its half-built epoch is not used later.
+  n = pcsSeg(set, 0x80, 1, 0);
+  n += pdsSeg(set + n, 235, 128, 128, 255);
+  n += seg(set + n, 0x15, ods, (int)sizeof ods);
+  assert(pgs_decode(d, set, n - 4, &f) == 0);
+  n = pcsSeg(set, 0, 1, 0);
+  memcpy(set + n, endSeg, 3); n += 3;
+  assert(pgs_decode(d, set, n, &f) == 0);
+  pgs_free(d);
+}
+
 int main(void) {
   assFrames();
   vobsub();
+  pgs();
   printf("embsub: ok\n");
   return 0;
 }

@@ -288,6 +288,7 @@ static int ofMeta(const char *start, const char *end, const char *kind, CatItem 
 // search screen cannot freeze between one keypress and the next.
 static char     searchTerm[96];     // the term ALREADY QUERIED
 static char     searchRequest[96];    // the term the threads should query
+static int      targetsGeneration;    // see disc_search_targets_generation
 static pthread_mutex_t searchLock = PTHREAD_MUTEX_INITIALIZER;
 
 // Escapes the term to fit in a URL path. Without this a space or an accent breaks
@@ -340,7 +341,10 @@ static int readSearch(const char *kind, const char *term, CatItem *output,
 // searching all the catalogues" — because it genuinely was not.
 #define SEARCH_TARGETS  16
 #define SEARCH_PER_TARGET 12          // one row per target, 12 fit on screen
-#define SEARCH_THREADS    3            // how many targets in flight at once
+// How many targets in flight at once. ALL of them, in practice: at 3, the fourth
+// catalogue waited for the first answer before it was even asked, and an addon
+// answers in 0.2-1.7 s — the slowest row arrived a whole round late.
+#define SEARCH_THREADS    8
 
 typedef struct {
   char base[300];
@@ -364,6 +368,11 @@ static struct {
 } resTarget[SEARCH_TARGETS];
 
 static int  generation;            // goes up with every new term
+// CINEMETA ON REQUEST. The owner's addons are the search; when a title is not in
+// them, the screen offers to ask Cinemeta too, and these are the two catalogues
+// that adds — for the current term only. `nBaseTargets` is where the manifests'
+// own end and the extras begin.
+static int  moreOn, nBaseTargets;
 static int  nextTarget;        // the work queue: the next index to query
 static int  threadsAlive;
 
@@ -460,8 +469,79 @@ void disc_targets_search_reset(void) {
   // it that it never installed (and a second pair when it had). It is now only
   // the fallback: see disc_targets_search_fallback.
   nTargets = 0;
+  moreOn = 0;
   memset(resTarget, 0, sizeof resTarget);
   pthread_mutex_unlock(&searchLock);
+}
+
+static void dropMoreLocked(void) {
+  int k;
+  if (!moreOn) return;
+  for (k = nBaseTargets; k < nTargets; k++) resTarget[k].n = 0;
+  nTargets = nBaseTargets;
+  moreOn = 0;
+}
+
+int disc_search_more_available(void) {
+  int k, ok;
+  pthread_mutex_lock(&searchLock);
+  ok = !moreOn && nTargets > 0;
+  for (k = 0; k < nTargets && ok; k++)
+    if (!strcmp(targets[k].base, CINEMETA)) ok = 0;   // Cinemeta is already searched
+  pthread_mutex_unlock(&searchLock);
+  return ok;
+}
+
+int disc_search_more_on(void) {
+  int v;
+  pthread_mutex_lock(&searchLock);
+  v = moreOn;
+  pthread_mutex_unlock(&searchLock);
+  return v;
+}
+
+static void *threadSearch(void *arg);
+static void spawnSearchThreads(void) {
+  int k, missing;
+  pthread_mutex_lock(&searchLock);
+  missing = SEARCH_THREADS - threadsAlive;
+  pthread_mutex_unlock(&searchLock);
+  for (k = 0; k < missing; k++) {
+    pthread_t t;
+    pthread_mutex_lock(&searchLock); threadsAlive++; pthread_mutex_unlock(&searchLock);
+    if (pthread_create(&t, NULL, threadSearch, NULL) != 0) {
+      pthread_mutex_lock(&searchLock); threadsAlive--; pthread_mutex_unlock(&searchLock);
+    } else {
+      pthread_detach(t);
+    }
+  }
+}
+
+void disc_search_more(void) {
+  int t, room;
+  const char *tt[2] = { "movie", "series" }, *rot[2] = { "Movies", "Series" };
+  pthread_mutex_lock(&searchLock);
+  room = !moreOn && searchRequest[0] && nTargets + 2 <= SEARCH_TARGETS;
+  if (room) {
+    nBaseTargets = nTargets;
+    for (t = 0; t < 2; t++) {
+      TargetSearch *a = &targets[nTargets];
+      snprintf(a->base,  sizeof a->base,  "%s", CINEMETA);
+      snprintf(a->kind,  sizeof a->kind,  "%s", tt[t]);
+      snprintf(a->id,    sizeof a->id,    "%s", "top");
+      snprintf(a->title, sizeof a->title, "%s", rot[t]);
+      snprintf(a->addon, sizeof a->addon, "%s", "Cinemeta");
+      resTarget[nTargets].n = 0;
+      nTargets++;
+    }
+    moreOn = 1;
+    // Only the new two are asked: the queue restarts at them, and the answers
+    // already in for the term stay, since the generation does not move.
+    nextTarget = nBaseTargets;
+    printf("[disc] search \"%s\": asking Cinemeta too\n", searchRequest); fflush(stdout);
+  }
+  pthread_mutex_unlock(&searchLock);
+  if (room) spawnSearchThreads();
 }
 
 void disc_targets_search_fallback(void) {
@@ -487,6 +567,7 @@ void disc_targets_search_fallback(void) {
 void disc_target_search(const char *base, const char *kind, const char *id,
                      const char *title, const char *addon) {
   pthread_mutex_lock(&searchLock);
+  dropMoreLocked();
   if (nTargets < SEARCH_TARGETS) {
     TargetSearch *a = &targets[nTargets++];
     snprintf(a->base,   sizeof a->base,   "%s", base ? base : "");
@@ -511,7 +592,13 @@ static int queryTarget(const TargetSearch *a, const char *term,
   // 6 s per target, like the web app (SEARCH_CATALOG_TIMEOUT 6500). A slow addon
   // does not freeze the screen: its row only appears when it arrives, and the
   // others are already there.
-  body = net_download(url, 6);
+  { Uint32 t0 = SDL_GetTicks();
+    // CACHED for five minutes: backspacing to a term already asked, or searching
+    // it again, answers from memory instead of the network.
+    body = net_download_cached(url, 6, 300);
+    printf("[disc] search %s/%s \"%s\": %u ms%s\n", a->addon, a->kind, term,
+           SDL_GetTicks() - t0, body ? "" : " (failed)");
+    fflush(stdout); }
   if (!body) return 0;
   p = js_array(body, NULL, "metas");
   while (p && n < max) {
@@ -562,7 +649,7 @@ static int correctedTerm(const char *term, char *dst, size_t size) {
     urlEscape(term, esc, sizeof esc);
     // The letter folder is IMDb's shard for the box; any letter answers.
     snprintf(url, sizeof url, "https://v3.sg.media-imdb.com/suggestion/x/%s.json", esc);
-    body = net_download(url, 5);
+    body = net_download_cached(url, 5, 300);
     if (body) {
       const char *p = js_array(body, NULL, "d");
       while (p && !fixTitle[0]) {
@@ -581,9 +668,117 @@ static int correctedTerm(const char *term, char *dst, size_t size) {
   // A suggestion that only differs in case or punctuation would ask the same
   // question twice.
   ok = fixTitle[0] && strcasecmp(fixTitle, term);
+  // A suggestion that merely CONTINUES the term is autocomplete, not a spelling
+  // fix: "breaking" -> "Breaking Bad" asked a films catalogue a second time for
+  // a series, a whole extra round before the row could settle. The fix is for
+  // "whale ridr", where the letters typed are wrong, not unfinished.
+  if (ok) {
+    char sf[96];
+    squash(fixTitle, sf, sizeof sf);
+    if (!strncmp(sf, sq, strlen(sq))) ok = 0;
+  }
   if (ok) snprintf(dst, size, "%s", fixTitle);
   pthread_mutex_unlock(&fixLock);
   return ok;
+}
+
+// --- popularity ---------------------------------------------------------------
+// The addons answer in THEIR order, and they do not say how well known a title is:
+// for "dropout" the Theranos series came fifth, under a 1970 film and an anime that
+// merely have the word in them. IMDb's suggestion box does know. Every entry carries
+// `rank`, IMDb's own popularity position (The Dropout #155, the 2006 "Dropout"
+// #19337), and that is the signal the search screen weighs its matches with.
+// It is the SAME request as the spelling fix above, through the same cache, so a
+// term that needs both costs one round trip; it goes out as one more job of the
+// search's own pool, in parallel with the addons, and is usually back first.
+#define POP_MAX 12
+static pthread_mutex_t popLock = PTHREAD_MUTEX_INITIALIZER;
+static char popWanted[96];            // under searchLock: the term still to look up
+static char popTerm[96];              // under popLock: the term `pop` answers
+// The box's answer is also what the search screen SUGGESTS: it is built for a
+// half-typed word ("dro" already lists The Dropout), ordered by fame, and back
+// before the addons. Only films and series are kept — it also lists people,
+// podcasts and games.
+typedef struct { char id[16]; int rank; char title[96]; char kind[8]; int year; } PopEntry;
+static PopEntry pop[POP_MAX];
+static int nPop;
+
+// IMDb's types onto the two the addons use; 0 for what is neither.
+static int imdbKind(const char *qid, char *kind, size_t size) {
+  if (!strcmp(qid, "movie") || !strcmp(qid, "tvMovie")) { snprintf(kind, size, "movie"); return 1; }
+  if (!strcmp(qid, "tvSeries") || !strcmp(qid, "tvMiniSeries")) { snprintf(kind, size, "series"); return 1; }
+  return 0;
+}
+
+static void fetchPopularity(const char *term) {
+  char url[400], esc[300], *body;
+  int n = 0, ok = 0;
+  static PopEntry got[POP_MAX];   // one fetch at a time: popWanted hands out one job
+  urlEscape(term, esc, sizeof esc);
+  snprintf(url, sizeof url, "https://v3.sg.media-imdb.com/suggestion/x/%s.json", esc);
+  body = net_download_cached(url, 5, 300);
+  if (body) {
+    const char *p = js_array(body, NULL, "d");
+    ok = 1;
+    while (p && n < POP_MAX) {
+      const char *f = js_end(p);
+      char qid[24] = "";
+      double rank = js_num(p, f, "rank", 0.0);
+      js_text(p, f, "qid", qid, sizeof qid);
+      if (js_text(p, f, "id", got[n].id, sizeof got[n].id) &&
+          !strncmp(got[n].id, "tt", 2) && imdbKind(qid, got[n].kind, sizeof got[n].kind) &&
+          js_text(p, f, "l", got[n].title, sizeof got[n].title)) {
+        got[n].rank = rank > 0.0 ? (int)rank : 0;
+        got[n].year = (int)js_num(p, f, "y", 0.0);
+        n++;
+      }
+      p = js_next(f);
+    }
+    free(body);
+  }
+  pthread_mutex_lock(&popLock);
+  // A failed request leaves no answer for the term, so the screen falls back to
+  // suggesting from the addons' own results instead of showing an empty list.
+  if (ok) {
+    memcpy(pop, got, sizeof pop[0] * (size_t)n);
+    nPop = n;
+    snprintf(popTerm, sizeof popTerm, "%s", term);
+  }
+  pthread_mutex_unlock(&popLock);
+}
+
+int disc_imdb_suggest_n(const char *term) {
+  int n = -1;
+  pthread_mutex_lock(&popLock);
+  if (term && !strcmp(term, popTerm)) n = nPop;
+  pthread_mutex_unlock(&popLock);
+  return n;
+}
+
+int disc_imdb_suggest(const char *term, int i, char *title, size_t titleSize,
+                      char *id, size_t idSize, char *kind, size_t kindSize, int *year) {
+  int ok = 0;
+  pthread_mutex_lock(&popLock);
+  if (term && !strcmp(term, popTerm) && i >= 0 && i < nPop) {
+    snprintf(title, titleSize, "%s", pop[i].title);
+    snprintf(id, idSize, "%s", pop[i].id);
+    snprintf(kind, kindSize, "%s", pop[i].kind);
+    *year = pop[i].year;
+    ok = 1;
+  }
+  pthread_mutex_unlock(&popLock);
+  return ok;
+}
+
+int disc_search_popularity(const char *term, const char *id) {
+  int k, rank = 0;
+  if (!term || !id || strncmp(id, "tt", 2)) return 0;
+  pthread_mutex_lock(&popLock);
+  if (!strcmp(term, popTerm))
+    for (k = 0; k < nPop; k++)
+      if (!strcmp(pop[k].id, id)) { rank = pop[k].rank; break; }
+  pthread_mutex_unlock(&popLock);
+  return rank;
 }
 
 static void *threadSearch(void *arg) {
@@ -596,6 +791,13 @@ static void *threadSearch(void *arg) {
     int n;
 
     pthread_mutex_lock(&searchLock);
+    if (popWanted[0]) {
+      snprintf(term, sizeof term, "%s", popWanted);
+      popWanted[0] = 0;
+      pthread_mutex_unlock(&searchLock);
+      fetchPopularity(term);
+      continue;
+    }
     if (nextTarget >= nTargets || !searchRequest[0]) {
       threadsAlive--;
       pthread_mutex_unlock(&searchLock);
@@ -629,30 +831,22 @@ static void *threadSearch(void *arg) {
 }
 
 void disc_fetch(const char *term) {
-  int k, missing;
+  int k;
   if (!term) return;
   pthread_mutex_lock(&searchLock);
   if (!strcmp(term, searchRequest)) { pthread_mutex_unlock(&searchLock); return; }
   snprintf(searchRequest, sizeof searchRequest, "%s", term);
+  snprintf(popWanted, sizeof popWanted, "%s", term);
+  dropMoreLocked();   // Cinemeta was asked for the last term only
   generation++;
   nextTarget = 0;
   // It zeroes the count, not the items: the screen may be drawing the current
   // frame, and reading half an item would be worse than one row fewer.
   for (k = 0; k < SEARCH_TARGETS; k++) resTarget[k].n = 0;
-  missing = SEARCH_THREADS - threadsAlive;
   pthread_mutex_unlock(&searchLock);
-
   // Threads on demand: the ones already alive pick up the new targets themselves,
   // because they read `nextTarget` under the lock on every round.
-  for (k = 0; k < missing; k++) {
-    pthread_t t;
-    pthread_mutex_lock(&searchLock); threadsAlive++; pthread_mutex_unlock(&searchLock);
-    if (pthread_create(&t, NULL, threadSearch, NULL) != 0) {
-      pthread_mutex_lock(&searchLock); threadsAlive--; pthread_mutex_unlock(&searchLock);
-    } else {
-      pthread_detach(t);
-    }
-  }
+  spawnSearchThreads();
 }
 
 int disc_search_generation(void) {
@@ -664,6 +858,14 @@ int disc_search_generation(void) {
 }
 
 int disc_search_n_targets(void) { return nTargets; }
+
+int disc_search_targets_generation(void) {
+  int g;
+  pthread_mutex_lock(&searchLock);
+  g = targetsGeneration;
+  pthread_mutex_unlock(&searchLock);
+  return g;
+}
 
 int disc_search_target_n(int target, const char *term) {
   int n = 0;
@@ -696,6 +898,21 @@ int disc_search_target_item(int target, int i, CatItem *dst) {
   pthread_mutex_lock(&searchLock);
   if (dst && target >= 0 && target < nTargets && i >= 0 && i < resTarget[target].n) {
     memcpy(dst, &resTarget[target].items[i], sizeof *dst);
+    ok = 1;
+  }
+  pthread_mutex_unlock(&searchLock);
+  return ok;
+}
+
+int disc_search_target_brief(int target, int i, char *title, size_t titleSize,
+                             char *id, size_t idSize, char *meta, size_t metaSize) {
+  int ok = 0;
+  pthread_mutex_lock(&searchLock);
+  if (target >= 0 && target < nTargets && i >= 0 && i < resTarget[target].n) {
+    const CatItem *it = &resTarget[target].items[i];
+    if (title) snprintf(title, titleSize, "%s", it->title);
+    if (id)    snprintf(id, idSize, "%s", it->imdb);
+    if (meta)  snprintf(meta, metaSize, "%s", it->meta);
     ok = 1;
   }
   pthread_mutex_unlock(&searchLock);
@@ -1579,6 +1796,31 @@ static int nextUpAllowed(const char *released, int anchorSeason, int season) {
     return (long)(when - now) <= (long)NEXTUP_NEW_SEASON_WINDOW_DAYS * 86400L; }
 }
 
+// A REWATCH IS NOT "CAUGHT UP". The watched map (watchedep) says THAT an episode
+// was watched, never WHEN: a series watched through S4E14 years ago and now
+// restarted from S1 has S1E3..S4E14 all marked, and skipping every watched
+// episode after the anchor offered S4E15 to someone who had just finished S1E2.
+//
+// So a watched episode only counts as watched in the CURRENT viewing when Trakt's
+// recent history (the same 100 plays, within NEXTUP_TRAKT_DAYS, that seed next up)
+// has it. That still covers the case the skip exists for — E5 watched, then E4:
+// E5 is in the recent history and the card says E6 — while an episode from an
+// earlier run through the series is next again.
+//
+// WITHOUT A RECENT HISTORY (no Trakt, or it did not arrive) nothing tells the two
+// apart, and the map is trusted as before.
+static TraktEpSeen recentSeen[100];
+static int nRecentSeen;
+
+static int seenThisViewing(const char *imdb, int season, int episode) {
+  int i;
+  if (nRecentSeen <= 0) return 1;
+  for (i = 0; i < nRecentSeen; i++)
+    if (recentSeen[i].season == season && recentSeen[i].episode == episode &&
+        sameWork(recentSeen[i].imdb, imdb)) return 1;
+  return 0;
+}
+
 // The FIRST episode after the anchor that survives every rule — found as a
 // minimum rather than by walking in order, because `videos` arrives in whatever
 // order the addon felt like and publishEpisodes below sorts its own copy. Sorting
@@ -1598,8 +1840,9 @@ static void resolveNext(const char *body, NextUp *t) {
     if (bestS && (s > bestS || (s == bestS && e >= bestE))) continue;
     // Already seen it — on Trakt or on the account, both of which write here.
     // An episode watched out of order is exactly why this is asked per episode
-    // and not assumed from the anchor.
-    if (watchedep_state(t->imdb, s, e) == 1) continue;
+    // and not assumed from the anchor. But only when it was seen IN THIS
+    // VIEWING: see seenThisViewing.
+    if (watchedep_state(t->imdb, s, e) == 1 && seenThisViewing(t->imdb, s, e)) continue;
     js_text(v, f, "released", released, sizeof released);
     if (!nextUpAllowed(released, t->season, s)) continue;
     bestS = s; bestE = e;
@@ -1764,6 +2007,12 @@ static int buildNextUp(const CatItem *busy, int nBusy, CatItem *output, long lon
   if (nextKeptProfile != profiles_active()) { nNextKept = 0; nextKeptProfile = profiles_active(); }
   n = nextUpSeeds(busy, nBusy, seeds, NEXTUP_MAX);
   if (n <= 0) return 0;
+  // Read once, before the threads, which only read it (seenThisViewing).
+  { long long cutoff = ((long long)time(NULL) - NEXTUP_TRAKT_DAYS * 86400LL) * 1000;
+    int got = trakt_recent_episodes(recentSeen, 100);
+    nRecentSeen = 0;
+    for (i = 0; i < got; i++)
+      if (recentSeen[i].ms >= cutoff) recentSeen[nRecentSeen++] = recentSeen[i]; }
   for (i = 0; i < n; i++) {
     created[i] = pthread_create(&threads[i], NULL, threadNextUp, &seeds[i]) == 0;
     if (!created[i]) threadNextUp(&seeds[i]);   // no thread: here, same result
@@ -2410,6 +2659,13 @@ static void *build(void *u) {
     // ROWS: a catalogue may be disabled on the home and still be good to search
     // (Akashi only has search, no row worth having).
     printf("[disc] %d search targets\n", disc_search_n_targets());
+    // A term asked for before the targets existed went to nobody, and disc_fetch
+    // refuses a repeat of the same term. The generation tells the search screen
+    // the list changed (disc_search_targets_generation) so it sends it again.
+    pthread_mutex_lock(&searchLock);
+    searchRequest[0] = 0;
+    targetsGeneration++;
+    pthread_mutex_unlock(&searchLock);
     mark("manifests read");
 
     // ensureOrderKeysWithPrefs: the saved order first, and the NEW keys appended at
@@ -3276,7 +3532,11 @@ static void *threadRow(void *u) {
   else      snprintf(url, sizeof url, "%s/catalog/%s/%s.json", base, type, id);
   // The same 8 s as readCatalog, for the same reason: an addon that is not
   // answering is not going to.
-  body = net_download(url, 8);
+  { Uint32 t0 = SDL_GetTicks();
+    body = net_download(url, 8);
+    printf("[disc] next page of %s (skip=%d): %u ms%s\n", id, skip,
+           (unsigned)(SDL_GetTicks() - t0), body ? "" : " (failed)");
+    fflush(stdout); }
   valid = body && strstr(body, "\"metas\"") ? 1 : 0;
   for (p = body ? js_array(body, NULL, "metas") : NULL; p; p = js_next(js_end(p))) {
     const char *f = js_end(p);

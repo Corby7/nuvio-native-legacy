@@ -596,7 +596,7 @@ void library_draw(Uint32 now) {
   // the REAL source — the list comes from Trakt, and without a Trakt credential
   // it is local — and how many titles are on screen.
   { char line[96];
-    snprintf(line, sizeof line, "%s  \xc2\xb7  %d %s",
+    snprintf(line, sizeof line, "%s  /  %d %s",
              trakt_active() ? "Trakt" : "Local", nFilter,
              nFilter == 1 ? "title" : "titles");
     // The grid-size button takes the right end of the title row, and the

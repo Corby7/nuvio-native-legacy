@@ -36,6 +36,14 @@ char *net_download_bin(const char *url, int seconds, long *n);
 // worth asking again with more patience; one that refuses is not.
 int net_timed_out(void);
 
+// 1 when THIS thread's last net_download* call was answered 404 or 410: the file
+// is not there, and asking again will not make it be. A missing episode still on
+// metahub is the case that needed it — four retries over a minute left the card
+// blank before it could fall back. net_clear_not_found resets it, for a caller
+// that may fail before reaching the network.
+int net_not_found(void);
+void net_clear_not_found(void);
+
 // With headers. `headers` is a NULL-terminated array of ready-made lines
 // ("Authorization: Bearer x"). It exists because of Trakt, which requires the
 // token and the application key in headers — there is no way to pass them in

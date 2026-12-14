@@ -242,11 +242,35 @@ void tex_new_frame(void) {
 } while (0)
 #endif
 
+// THE HERO'S OWN ENTRY. The hero and the cards draw the same backdrop, and with one
+// entry per file the hero's 1920 decode stayed with the file: promotion only goes
+// up, so every landscape card that had once been the focused title went on being
+// drawn from an ~8 MB texture at 480 wide. MEASURED on the C3 (2026-12-14),
+// scrolling the home: nine such backdrops, 71 MB of the 96 MB budget, all still
+// drawn as cards, and the cache evicting the posters on screen to make room (186
+// of 590 evictions in one pass, the same poster evicted and re-decoded twice). The
+// tag gives the hero a texture of its own, which goes old the moment the focus
+// moves on; the file, the download and the disk cache stay shared (untagged).
+#define NV_TEX_HERO_TAG "#hero"
+
 static int findIndex(const char *path, unsigned long h) {
   for (int i = 0; i < nMax; i++)
     if (items[i].state != EMPTY && items[i].hash == h &&
         strcmp(items[i].path, path) == 0) return i;
   return -1;
+}
+
+// The entry that answers questions about the FILE (its aspect, tint, failure):
+// the plain one, or the hero's (NV_TEX_HERO_TAG) when the plain one has no
+// texture. The hero asks with the bare path, and both read the same file.
+// Called with the mutex held.
+static int orHero(int i, const char *path) {
+  char key[512];
+  int j;
+  if (i >= 0 && items[i].h > 0) return i;
+  if (snprintf(key, sizeof key, "%s" NV_TEX_HERO_TAG, path) >= (int)sizeof key) return i;
+  j = findIndex(key, hashPath(key));
+  return j >= 0 ? j : i;
 }
 
 // Picks an LRU victim among the READY ones. It never discards what is in flight,
@@ -595,11 +619,19 @@ static void slowAdd(const char *url);
 // Downloads the URL into the cache, if it is not already there. Returns 1 if there
 // is a usable file at the end. It runs on the decode thread, so blocking here costs
 // no frames. `seconds` is the ceiling for the download; see the slow lane.
-// The art's own path, without tex_get_blurred's tag: the blurred entry reads the
-// same file as the sharp one, so it must download and cache under the same name.
+// The art's own path, without tex_get_blurred's or tex_get_hero's tag: those
+// entries read the same file as the plain one, so it must download and cache under the same name.
+static int tagged(const char *path, const char *tag) {
+  size_t n = strlen(path), t = strlen(tag);
+  return n > t && !strcmp(path + n - t, tag);
+}
+
 static const char *untagged(const char *path, char *buf, size_t size) {
-  size_t n = strlen(path), t = sizeof NV_TEX_BLUR_TAG - 1;
-  if (n <= t || n - t >= size || strcmp(path + n - t, NV_TEX_BLUR_TAG)) return path;
+  size_t n = strlen(path), t;
+  if (tagged(path, NV_TEX_BLUR_TAG)) t = sizeof NV_TEX_BLUR_TAG - 1;
+  else if (tagged(path, NV_TEX_HERO_TAG)) t = sizeof NV_TEX_HERO_TAG - 1;
+  else return path;
+  if (n - t >= size) return path;
   memcpy(buf, path, n - t);
   buf[n - t] = 0;
   return buf;
@@ -929,7 +961,9 @@ static int threadNet(void *arg) {
     }
     SDL_UnlockMutex(mtx);
 
+    net_clear_not_found();
     if (!ensureLocal(path, local, sizeof local)) {
+      int gone = net_not_found();
       // The download failed. It marks the failure HERE so the backoff counts —
       // before, it was the decode that marked it, and until then the item stayed
       // PENDING taking up a slot.
@@ -944,6 +978,9 @@ static int threadNet(void *arg) {
       }
       items[idx].state = FAILED;
       items[idx].failures++;
+      // A 404 is an answer, not a blip: given up at once (tex_failed's 4), so a
+      // card can show its fallback art now instead of after a minute of retries.
+      if (gone && items[idx].failures < 4) items[idx].failures = 4;
       items[idx].tryIn = SDL_GetTicks() +
           (items[idx].failures == 1 ? 2000 : (items[idx].failures == 2 ? 10000 : 60000));
       SDL_UnlockMutex(mtx);
@@ -1114,8 +1151,7 @@ static int threadDecode(void *arg) {
     }
 
     if (conv && conv->format->BytesPerPixel == 4) {
-      char bare[512];
-      if (untagged(origin, bare, sizeof bare) != origin) soften(conv);
+      if (tagged(origin, NV_TEX_BLUR_TAG)) soften(conv);
     }
 
     // A LUMINANCE MEASUREMENT, here and not while drawing: this thread already has
@@ -1556,7 +1592,10 @@ GLuint tex_get_blurred(const char *path, float *aspect) {
 }
 
 GLuint tex_get_hero(const char *path) {
-  return tex_get_limit(path, NV_TEX_HERO_WIDTH_MAX);
+  char key[512];
+  if (!path || !*path) return 0;
+  if (snprintf(key, sizeof key, "%s" NV_TEX_HERO_TAG, path) >= (int)sizeof key) return 0;
+  return tex_get_limit(key, NV_TEX_HERO_WIDTH_MAX);
 }
 
 // The drawing width and NOTHING MORE: no NV_TEX_SLACK, no rounding up to 32, no 128
@@ -1577,6 +1616,7 @@ float tex_aspect(const char *path) {
   float a = 0.0f;
   unsigned long h = hashPath(path);
   int i; SEARCH_MEASURE(i, path, h);
+  i = orHero(i, path);
   // NOT gated on READY: while a promotion re-decodes, the item is PENDING and the
   // PREVIOUS texture is still on the GPU and still being drawn (see tex_get_limit).
   // Answering 0 for those frames would hand the card an unknown aspect and the
@@ -1600,6 +1640,7 @@ int tex_source_width(const char *path) {
   int w = 0;
   unsigned long h = hashPath(path);
   int i; SEARCH_MEASURE(i, path, h);
+  i = orHero(i, path);
   // Gated as tex_aspect is: on the texture existing, answered from the file.
   if (i >= 0 && items[i].h > 0) w = items[i].srcW > 0 ? items[i].srcW : items[i].w;
   SDL_UnlockMutex(mtx);
@@ -1613,6 +1654,7 @@ int tex_failed(const char *path) {
   if (!path || !*path) return 0;
   h = hashPath(path);
   SEARCH_MEASURE(i, path, h);
+  i = orHero(i, path);
   // A path the cache has never seen is not a failure: it is about to be asked
   // for. Only a spent FAILED entry answers yes.
   //
@@ -1633,6 +1675,7 @@ int tex_content_box(const char *path, float box[4]) {
   if (!path || !*path) return 0;
   h = hashPath(path);
   SEARCH_MEASURE(i, path, h);
+  i = orHero(i, path);
   // Same as tex_aspect: the box belongs to the resident texture, not to the state.
   if (i >= 0 && items[i].h > 0 && items[i].boxKnown) {
     memcpy(box, items[i].box, sizeof items[i].box);
@@ -1649,6 +1692,7 @@ int tex_brand_dark(const char *path) {
   if (!path || !*path) return 0;
   h = hashPath(path);
   SEARCH_MEASURE(i, path, h);
+  i = orHero(i, path);
   // luma < 0 means "not measured yet": answer NO, so as not to tint art that is
   // still to arrive. Err on the side of not touching it.
   // Same as tex_aspect: luma belongs to the resident texture, not to the state.
@@ -1665,6 +1709,7 @@ int tex_tint(const char *path, float rgb[3]) {
   if (!path || !*path) return 0;
   h = hashPath(path);
   SEARCH_MEASURE(i, path, h);
+  i = orHero(i, path);
   if (i >= 0 && items[i].luma >= 0) {
     for (int k = 0; k < 3; k++) rgb[k] = items[i].tint[k] / 255.0f;
     r = 1;

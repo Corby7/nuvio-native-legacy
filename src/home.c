@@ -460,6 +460,14 @@ static Uint32 heroCopyIn = 0;       // when the copy on screen became the curren
 // alpha, so the two are never seen out of step.
 static float  heroLogo = 1.0f;
 static int    heroLogoReady = 1;
+// THE COPY STEPS BACK WHILE THE TRAILER PLAYS (option 3 of the "hero trailer"
+// canvas, picked by the owner 2026-12-14). NV_HERO_RECEDE_AFTER_MS after the video
+// stands at full strength, and as long again after any key, the details and the
+// synopsis fade and the logo shrinks down onto the block's base, so the moving
+// picture has the stage. 0 copy up, 1 stepped back. See heroRecedeStep.
+static float  heroRecede = 0.0f;
+#define NV_HERO_RECEDE_LOGO 0.68f   // the logo's scale when stepped back
+static Uint32 heroWakeAt = 0;       // the last key on the home
 // The candidate whose copy has already been laid out by the warm pass, so it runs
 // only for the frames it actually has work in. -1 = nothing warmed. See the call
 // at the end of drawHero.
@@ -563,7 +571,7 @@ static void heroShotArt(const char *art, GfxRect rect, GfxMode mode,
 // SCREEN x the ramp clears at, and the SCREEN y the art is gone by.
 //
 // See the note on NV_HERO_FIT_CLEAR_X in layout.h for the two anchors: they are
-// GFX_HERO_FULL's own measured stops, so the band at 100% IS the full-screen hero.
+// GFX_HERO_FULL's former measured stops (it has since moved to eased fields).
 static void heroFitPar(GfxRect r, float *px, float *py) {
   float cover = r.w > 1.0f ? (NV_HERO_FIT_CLEAR_X - r.x) / r.w
                            : NV_HERO_FIT_EDGE_MIN;
@@ -837,7 +845,9 @@ static const char *art_by_identity(int index_, int landscape) {
 static const char *art_of_card(KindRow kind, int index_, int landscape) {
   if ((kind == ROW_CONTINUE || kind == ROW_RETURN) && settings_cw_thumb_episode()) {
     const CatItem *item = cat_item_exact(index_);
-    if (item && item->thumbEp[0]) return item->thumbEp;
+    // A still the server does not have (metahub answers 404 for some episodes)
+    // falls back to the series' art instead of leaving the card blank.
+    if (item && item->thumbEp[0] && !tex_failed(item->thumbEp)) return item->thumbEp;
   }
   return art_by_identity(index_, landscape);
 }
@@ -901,8 +911,7 @@ static float heightTotalOf(KindRow t) {
 // larger than anything Apple uses, so for it the gap stays proportional — otherwise
 // the invasion (31px) eats almost all the breathing room.
 static float gapOf(KindRow t) {
-  (void)t;
-  return NV_CARD_GAP;
+  return (t == ROW_CONTINUE || t == ROW_CATALOGS) ? NV_WIDE_CARD_GAP : NV_CARD_GAP;
 }
 // The vertical step between rows. `.home-modern-landscape-posters` tightens
 // `--home-row-gap` from 32 to 24 (components.css:6473) — the landscape row is shorter
@@ -1233,6 +1242,7 @@ void home_event(const SDL_Event *e) {
 
   if (e->type != SDL_KEYDOWN) return;
   SDL_Keycode k = e->key.keysym.sym;
+  heroWakeAt = SDL_GetTicks();   // a key brings the hero's copy back (heroRecede)
   // BACK ON THE HOME OPENS THE SIDEBAR; it does not leave. The bar is the last
   // stop of every chain of Backs, and a Back pressed with it open is the one that
   // exits (app.c). Leaving straight from the home threw the owner out of the app
@@ -1812,9 +1822,17 @@ static void warmHero(int target, int previous) {
 // screen of the same list, the row asks for the next page as the owner walks into
 // its last cards, and the posters are simply there when they arrive.
 //
-// THREE CARDS OF WARNING and not one: the page is a network round trip, and asked
-// for on the last card the owner is already looking at the end of the row while it
-// flies. Three is roughly the screen's remaining width at a walking pace.
+// THE WARNING IS A SCREENFUL AND MORE, NOT THREE CARDS. The focused card sits at
+// the row's left edge, so the row's end comes on screen as soon as the last card
+// is within a screen's width of the focus — about eight posters. Three cards of
+// warning meant looking at the end of the row for five presses while the page
+// flew. So the ask goes out when the last card is still NV_ROW_MORE_AHEAD cards
+// past the screen's edge, which a held key needs a second or more to cross.
+//
+// A row is born with twelve, less than a screenful plus that margin, so it would
+// ask the moment the focus lands on it. The rest period stops the rows the focus
+// only passes through on its way down from each spending a request (and holding
+// the one-at-a-time page lane while the row actually wanted waits).
 //
 // Only the rows that CAME FROM a catalogue can grow — "Continue watching", the
 // Trakt lists and the collections have no `base` to ask.
@@ -1827,14 +1845,23 @@ static void warmHero(int target, int previous) {
 // Everything else about when to stop lives in discover.c: a row whose catalogue
 // has run out is remembered there, so this may ask on every frame and cost
 // nothing.
+#define NV_ROW_MORE_AHEAD   8
+#define NV_ROW_MORE_REST_MS 350
 static void growRow(void) {
+  static int restRow = -1;
+  static Uint32 restSince;
   const Row *s;
+  int onScreen;
   if (focus.row < 0 || focus.row >= nRows) return;
+  if (focus.row != restRow) { restRow = focus.row; restSince = SDL_GetTicks(); }
   s = &rows[focus.row];
   if (!s->base[0] || !s->catId[0]) return;
   if (s->kind == ROW_TOP10 || s->kind == ROW_CATALOGS) return;
   if (s->n >= MAX_CARDS) return;
-  if (focus.column < s->n - 3) return;
+  if (focus.column == 0 && SDL_GetTicks() - restSince < NV_ROW_MORE_REST_MS) return;
+  { float step = rowWidth(focus.row) + gapOf(s->kind);
+    onScreen = step > 1.0f ? (int)(NV_SCREEN_W / step) + 1 : 8; }
+  if (focus.column < s->n - onScreen - NV_ROW_MORE_AHEAD) return;
   disc_row_more(s->key, s->base, s->catKind, s->catId, s->n);
 }
 
@@ -2276,6 +2303,24 @@ void home_hero_rect(float *x, float *y, float *w, float *h) {
   *w = heroArtRect.w; *h = heroArtRect.h;
 }
 
+// PLAY STRAIGHT FROM THE HOME: whether the hero is showing title `index` right now,
+// and if so where its logo rests and the width it was asked for at. The player grows
+// this hero to full screen and flies the logo out of it (player_open_from_home); a
+// hero showing another title — still crossfading, or switched off — has nothing to
+// hand over, and the player opens the ordinary way. logo->w is 0 with no logo.
+int home_hero_handoff(int index, GfxRect *logo, float *texW) {
+  const CatItem *hc = cat_item_exact(heroCurrent), *pc = cat_item(index);
+  logo->x = logo->y = logo->w = logo->h = 0.0f; *texW = 0.0f;
+  if (!settings_hero_on() || !hc || !pc || heroEnters < 1.0f || famFade > 0.0f ||
+      heroPending != heroCurrent) return 0;
+  if (hc != pc && (!hc->imdb[0] || strcmp(hc->imdb, pc->imdb))) return 0;
+  if (heroLogoValid && hc->logo[0] && anim_smooth(heroLogo) > 0.99f) {
+    *logo = heroLogoRect;
+    *texW = settings_hero_full() ? NV_LOGO_HERO_FULL_MAX_W : NV_LOGO_HERO_MAX_W;
+  }
+  return 1;
+}
+
 int home_hero_logo_rect(float *x, float *y, float *w, float *h) {
   if (!heroLogoValid) return 0;
   *x = heroLogoRect.x; *y = heroLogoRect.y;
@@ -2387,6 +2432,10 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
   char metaBuf[288];
   const char *tok[NV_HERO_META_MAXTOK];
   int nTok = 0, nLead = 0;
+  // The episode code and the episode's own name lead the line in bold white, after a
+  // plain space with no separator: "S1 E1 Pilot / TV Show / ...". -1 when absent.
+  // Tried on the resume line instead ("Resume S1 E1 Pilot") and it read worse there.
+  int iHead = -1, iName = -1;
   metaBuf[0] = 0;
   { size_t o = 0;
     // Copies into metaBuf and returns a pointer to it: the tokens have to outlive the
@@ -2408,7 +2457,14 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
     if (contHero && ci && ci->season > 0) {
       char header[64];
       snprintf(header, sizeof header, "S%d E%d", ci->season, ci->episode);
+      int before = nTok;
       META_PUSH(header);
+      if (nTok > before) iHead = before;
+      if (iHead >= 0 && ci->nameEpisode[0]) {
+        before = nTok;
+        META_PUSH(ci->nameEpisode);
+        if (nTok > before) iName = before;
+      }
     }
     // ci->genre arrives "·"-joined as (type, genre, genre...). ONE genre, like the
     // measured line: "Movie • Action", not "TV Show • Reality • Romance". The third
@@ -2452,8 +2508,13 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
   // not a reason to separate it from the year and the runtime it belongs with.
   char highlight[64];
   highlight[0] = 0;
-  if (contHero) snprintf(highlight, sizeof highlight, "%d MINUTES LEFT",
-                         ci->remainingMin);
+  if (contHero) {
+    if (ci->remainingMin >= 60)
+      snprintf(highlight, sizeof highlight, "%dh %dm left",
+               ci->remainingMin / 60, ci->remainingMin % 60);
+    else
+      snprintf(highlight, sizeof highlight, "%d min left", ci->remainingMin);
+  }
   char score[8];
   score[0] = 0;
   // homeImdbRatingsVisibility: Settings -> Catalogue rows -> Overall ratings.
@@ -2486,7 +2547,7 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
   // the copy stacks against a height it is not drawn at.
   float reserved = NV_LOGO_HERO_H + NV_HERO_COPY_LINE + NV_HERO_SIN_MARGIN
                  + (metaLine[0] ? NV_HERO_COPY_LINE + NV_LD_HERO_META : 0.0f)
-                 + (hasSec      ? NV_HERO_COPY_LINE + NV_LD_HERO_SEC  : 0.0f);
+                 + (hasSec      ? NV_HERO_COPY_LINE + NV_LD_HERO_RESUME : 0.0f);
   int nSin = (int)floorf((NV_HERO_COPY_H - reserved) / NV_LD_HERO_SIN);
   if (nSin > 4) nSin = 4;
   if (nSin < 1) nSin = 1;
@@ -2497,10 +2558,13 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
   float ySin  = base - hSin;
   // The synopsis carries its own 4px of margin on top of the column's gap; the rest
   // of the block is spaced by the gap alone.
-  float ySec  = hasSec ? (ySin - (synopsis[0] ? NV_HERO_COPY_LINE + NV_HERO_SIN_MARGIN
+  // The resume line gets NV_HERO_RESUME_GAP_Y on both sides, wider than the column's
+  // 12: the H1 design's breathing room. Deliberately NOT counted in `reserved` above,
+  // so the synopsis keeps its three lines and the block grows upward by the difference.
+  float ySec  = hasSec ? (ySin - (synopsis[0] ? NV_HERO_RESUME_GAP_Y + NV_HERO_SIN_MARGIN
                                               : 0.0f)
-                          - NV_LD_HERO_SEC) : ySin;
-  float yMeta = ySec - (hasSec ? NV_HERO_COPY_LINE
+                          - NV_LD_HERO_RESUME) : ySin;
+  float yMeta = ySec - (hasSec ? NV_HERO_RESUME_GAP_Y
                               : (synopsis[0] ? NV_HERO_COPY_LINE + NV_HERO_SIN_MARGIN
                                              : 0.0f))
                 - (metaLine[0] ? NV_LD_HERO_META : 0.0f);
@@ -2550,7 +2614,8 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
   // box IS the row. Either way it is the row's BASE the gap hangs from.
   // A title with NO logo must not hand the detail the previous title's rect: the
   // flight would start from a place nothing has ever been drawn.
-  if (!tlogo && !(ci && ci->logo[0])) heroLogoValid = 0;
+  // Not from the warm pass: that block is another title's, laid out unseen.
+  if (!warm && !tlogo && !(ci && ci->logo[0])) heroLogoValid = 0;
   float hLogo = tlogo ? hTitle : NV_LOGO_HERO_H;
   float logoY = yMeta - NV_HERO_LOGO_GAP - hLogo;
 
@@ -2558,9 +2623,19 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
     // object-position: left top — the art sits at the TOP of its box, which is now
     // the art's own height, so that edge is also its base.
     GfxRect rl = { x, logoY, wTitle, hTitle };
+    // STEPPED BACK (heroRecede): the logo shrinks to NV_HERO_RECEDE_LOGO about its
+    // bottom-left corner while that corner travels down to the block's base, where
+    // the synopsis ended. Recorded below as drawn, so a title screen opened from
+    // here flies the logo from where it actually is.
+    if (!warm && heroRecede > 0.0f) {
+      float rc = anim_smooth(heroRecede);
+      float sc = 1.0f - (1.0f - NV_HERO_RECEDE_LOGO) * rc;
+      float bottom = logoY + hTitle + (base - (logoY + hTitle)) * rc;
+      rl.w = wTitle * sc; rl.h = hTitle * sc; rl.y = bottom - rl.h;
+    }
     // Recorded BEFORE the slide and before any decision not to draw: what the detail
     // wants is where this logo RESTS, not where a transition has pushed it to.
-    heroLogoRect = rl; heroLogoRect.y = rl.y - slideDownCopy; heroLogoValid = 1;
+    if (!warm) { heroLogoRect = rl; heroLogoRect.y = rl.y - slideDownCopy; heroLogoValid = 1; }
     gfx_tex_aspect_current = 0.0f;
     // A dark logo becomes white. The same rule as the detail screen's: TMDB does not
     // mark light/dark, so the decision comes from the MEASURED luminance
@@ -2590,6 +2665,8 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
       // replace. The rest of the copy still goes down and fades, as it did.
       float aLogo = alpha * anim_smooth(heroLogo);
       if (detail_shared_origin() && detail_progress() > 0.001f) aLogo = 0.0f;
+      // The same for the player's flight out of here (Continue watching -> play).
+      if (!warm && player_home_logo_in_flight()) aLogo = 0.0f;
       if (aLogo > 0.004f)
         gfx_rect(rl, tlogo, m, 0, 0, 0, 0.0f, 1, 1, 1, aLogo); }
   } else {
@@ -2607,6 +2684,9 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
                          alpha);
     }
   }
+
+  // Everything below the logo fades as the copy steps back (heroRecede).
+  if (!warm) alpha *= 1.0f - anim_smooth(heroRecede);
 
   if (metaLine[0]) {
     // TOKEN BY TOKEN, with the separators DIMMER than the words. That is the whole
@@ -2629,7 +2709,9 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
     float imdbW = 0.0f;
     if (score[0]) {
       ln = txt_line(TXT_HERO_META, score, 179, 179, 179, 255);
-      imdbW = NV_HERO_IMDB_GAP + NV_HERO_IMDB_W + 10.0f + (float)ln.w;
+      TxtLine lm = txt_line(TXT_SRC_CHIP, "IMDb", 255, 255, 255, 255);
+      imdbW = NV_HERO_META_SEP * 3.0f + (float)lm.w + NV_HERO_IMDB_PADX * 2.0f
+            + NV_HERO_IMDB_SCORE_GAP + (float)ln.w;
     }
     float limit = NV_SCREEN_W - NV_HOME_SAFE_RIGHT - imdbW;
     int ink  = (int)(255.0f * NV_HERO_META_INK  + 0.5f);
@@ -2637,75 +2719,87 @@ static int drawHeroCopy(const CatItem *ci, float alpha, float slideDownCopy,
     float cx = x, hLine = 0.0f;
     int drawn = 0;
     for (int i = 0; i < nTok; i++) {
-      TxtLine lt = txt_line(TXT_HERO_META, tok[i], ink, ink, ink, 255);
+      TxtLine lt = (i == iHead || i == iName)
+          ? txt_line(TXT_HERO_META_B, tok[i], 255, 255, 255, 255)
+          : txt_line(TXT_HERO_META, tok[i], ink, ink, ink, 255);
       float sep = 0.0f, lead = 0.0f;
       TxtLine ld = { 0, 0, 0 };
-      if (drawn) {
+      if (drawn && i == iName) {
+        // The episode's name belongs to its code: a word space, no mark.
+        sep = NV_HERO_META_SEP * 0.75f;
+      } else if (drawn) {
         // The group boundary KEEPS ITS DOT and widens the space BEFORE it. Measured:
         // the lead group ends at 370.7, the trailing group opens at 384.7 (a gap of 14)
         // and its first dot sits there, with the usual 12 after it. Dropping the dot
         // entirely — which is what the first attempt did — reads as a missing separator,
         // not as a group.
         lead = (i == nLead) ? NV_HERO_META_GROUP : NV_HERO_META_SEP;
-        ld = txt_line(TXT_HERO_META, "\xe2\x80\xa2", dim, dim, dim, 255);
+        // A SLASH, not a dot: the 2026-12 "H1" pick. Same dim ink, same spacing.
+        ld = txt_line(TXT_HERO_META, "/", dim, dim, dim, 255);
         sep = lead + (float)ld.w + NV_HERO_META_SEP;
       }
       // A token that does not fit is dropped WHOLE, with its separator. Trimming it
       // mid-word, which txt_line_trim did to the joined string, left an ellipsis in the
       // middle of a genre.
       if (cx + sep + (float)lt.w > limit) break;
-      if (drawn) {
+      if (drawn && i != iName)
         txt_draw_alpha(ld, cx + lead,
                        yMeta + ((float)lt.h - (float)ld.h) * 0.5f, alpha);
-        cx += sep;
-      }
+      cx += sep;
       txt_draw_alpha(lt, cx, yMeta, alpha);
       cx += (float)lt.w;
       if ((float)lt.h > hLine) hLine = (float)lt.h;
       drawn++;
     }
     if (score[0] && drawn) {
-      // .home-hero-imdb: the 40px mark and the score just after it, with 10 of breathing
-      // room. THE REAL MARK, art/icons/imdb_logo.png — the same file the title screen's
-      // meta line draws, and the one NuvioWeb serves from `renderImdbBadge`.
-      //
-      // It used to be a HAND-BUILT PLATE: a 40px yellow rectangle with "IMDb" set in
-      // TXT_MINI and centred in it, on the grounds that the SVG is not packaged. The
-      // PNG is, and the letters of the real mark run edge to edge — which is the whole
-      // design of it, and no amount of nudging a font size reproduces that.
-      //
-      // The score stays at 179 grey — measured BRIGHTER than the tokens around it,
-      // because it is the one number on the line anyone looks for. NOT the mark's
-      // yellow the title screen uses: tried here, and over the hero it pulled the eye
-      // off the title — the mark beside it is yellow enough.
-      float bx = cx + NV_HERO_META_SEP * 2.0f;
-      { TxtLine ld = txt_line(TXT_HERO_META, "\xe2\x80\xa2", dim, dim, dim, 255);
-        txt_draw_alpha(ld, cx + NV_HERO_META_SEP,
-                       yMeta + (hLine - (float)ld.h) * 0.5f, alpha);
-        bx = cx + NV_HERO_META_SEP * 2.0f + (float)ld.w + NV_HERO_IMDB_GAP; }
-      // THE HEIGHT FOLLOWS THE FILE, not a constant: forcing the mark into a fixed box
-      // would stretch it by whatever the rounding left over. NV_IMDB_MARK_AR stands in
-      // for the one frame before the decode lands — the same two-step the hero logo does.
-      const char *fileMark = gfx_icon_path("imdb_logo");
-      float arMark = tex_aspect(fileMark);
-      float sh = NV_HERO_IMDB_W / (arMark > 0.0f ? arMark : NV_IMDB_MARK_AR);
-      float sy = yMeta + (hLine - sh) * 0.5f;
-      // Invisible is not submitted — see the note on the logo above.
-      // GFX_TEXT keeps the texture's RGB *and* its alpha, the only mode that can draw
-      // black letters on a yellow plate; gfx_icon's GFX_BRAND would take the alpha alone
-      // and flatten both into one tint.
-      GLuint markImdb = tex_get_exact(fileMark, NV_IMDB_MARK_TEX_W);
-      if (markImdb && alpha > 0.004f)
-        gfx_rect((GfxRect){ bx, sy, NV_HERO_IMDB_W, sh }, markImdb, GFX_TEXT,
-                 0, 0, 0, 0.0f, 1, 1, 1, alpha);
-      txt_draw_alpha(ln, bx + NV_HERO_IMDB_W + 10.0f, yMeta, alpha);
+      // THE IMDb TAG, OUTLINED: "IMDb" in 18/700 white inside a thin rounded border at
+      // 55% white, then the score. The 2026-12 "H1" pick, over the yellow PNG mark
+      // that sat here before: on the hero the yellow was the loudest thing in the
+      // block after the title, and the outlined tag reads as one more fact on the line.
+      // The title screen still draws the real yellow mark.
+      TxtLine ld = txt_line(TXT_HERO_META, "/", dim, dim, dim, 255);
+      txt_draw_alpha(ld, cx + NV_HERO_META_SEP,
+                     yMeta + (hLine - (float)ld.h) * 0.5f, alpha);
+      float bx = cx + NV_HERO_META_SEP * 2.0f + (float)ld.w;
+      TxtLine lm = txt_line(TXT_SRC_CHIP, "IMDb", 255, 255, 255, 255);
+      float bw = (float)lm.w + NV_HERO_IMDB_PADX * 2.0f;
+      float bh = (float)lm.h + NV_HERO_IMDB_PADY * 2.0f;
+      float by = yMeta + (hLine - bh) * 0.5f;
+      if (alpha > 0.004f)
+        gfx_rect((GfxRect){ bx, by, bw, bh }, 0, GFX_RING_INSET, 0,
+                 NV_HERO_IMDB_BORDER / bh, 0, NV_HERO_IMDB_RADIUS / bh,
+                 1, 1, 1, NV_HERO_IMDB_BORDER_A * alpha);
+      txt_draw_alpha(lm, bx + NV_HERO_IMDB_PADX, by + NV_HERO_IMDB_PADY, alpha);
+      txt_draw_alpha(ln, bx + bw + NV_HERO_IMDB_SCORE_GAP, yMeta, alpha);
     }
   }
 
   if (hasSec) {
-    // .home-modern-hero-highlight: full white, weight 600, tracking 0.04em.
-    txt_tracking(TXT_HERO_SEC, highlight, 255, 255, 255, x, ySec, alpha,
-                 NV_FT_HERO_SEC * 0.04f);
+    // THE RESUME LINE: > Resume  ━━━────  36 min left. Everything is centred on the
+    // line box. The bar is the cards' own progress style (#F5F5F5 fill over a faint
+    // white track), not a new accent: the app has no blue anywhere else.
+    float cy = ySec + NV_LD_HERO_RESUME * 0.5f, cx = x;
+    float ic = NV_HERO_RESUME_ICON;
+    if (alpha > 0.004f)
+      gfx_icon_at((GfxRect){ cx, cy - ic * 0.5f, ic, ic }, "play", ic, 1, 1, 1, alpha);
+    cx += ic + NV_HERO_RESUME_GAP;
+    TxtLine lr = txt_line(TXT_HERO_RESUME, "Resume", 255, 255, 255, 255);
+    txt_draw_alpha(lr, cx, cy - (float)lr.h * 0.5f, alpha);
+    cx += (float)lr.w + NV_HERO_RESUME_SEP;
+    { float bh = NV_HERO_RESUME_BAR_H, bw = NV_HERO_RESUME_BAR_W;
+      float f = anim_clamp(ci->progress / 100.0f, 0.0f, 1.0f);
+      float wf = bw * f;
+      if (wf < NV_CW_BAR_MINW) wf = NV_CW_BAR_MINW;
+      if (alpha > 0.004f) {
+        gfx_color((GfxRect){ cx, cy - bh * 0.5f, bw, bh }, 0.5f,
+                  1, 1, 1, NV_HERO_RESUME_TRACK * alpha);
+        gfx_color((GfxRect){ cx, cy - bh * 0.5f, wf, bh }, 0.5f,
+                  0.961f, 0.961f, 0.961f, alpha);
+      }
+      cx += bw + NV_HERO_RESUME_SEP; }
+    { int ink = (int)(255.0f * NV_HERO_META_INK + 0.5f);
+      TxtLine lt = txt_line(TXT_HERO_META, highlight, ink, ink, ink, 255);
+      txt_draw_alpha(lt, cx, cy - (float)lt.h * 0.5f, alpha); }
   }
 
   if (synopsis[0])
@@ -2847,6 +2941,7 @@ static struct {
   int      win[4];       // the plane's rect as last sent
   int      cropped;      // the source crop went out with it
   int      cropW, cropH; // the frame size the crop went out for, 0 = no crop yet
+  Uint32   fullAt;       // when the video first stood at full strength, 0 = not yet
 } ht;
 
 // THE LETTERBOX. IMDb serves a scope trailer as a 16:9 frame with the black bars
@@ -2869,6 +2964,7 @@ static void heroTrailerRelease(void) {
   ht.reveal = 0.0f;
   ht.win[2] = 0;
   ht.cropW = ht.cropH = 0;
+  ht.fullAt = 0;
 }
 
 // The plane in the art's rect, COVER-cropped: a hardware plane only stretches, and a
@@ -2943,6 +3039,11 @@ static void heroTrailerPar(GfxRect tr, GfxRect art, float *px, float *py) {
     *px = c; }
 }
 
+// The trailer's rect as a fraction of the screen: the uCell GFX_HERO_FIT and
+// GFX_HERO_VEIL read to place their landing and corner pool on the screen.
+static GfxRect heroTrailerCell(GfxRect r) {
+  return (GfxRect){ r.x / NV_SCREEN_W, r.y / NV_SCREEN_H, r.w / NV_SCREEN_W, r.h / NV_SCREEN_H };
+}
 // Runs every frame the poster hero is drawn, after the art. `r` is the art's rect,
 // `settled` whether the hero is at rest on the focused title with nothing else
 // moving over it. Draws the video (or the hole) over the art when there is one.
@@ -2963,6 +3064,8 @@ static void heroTrailerStep(const CatItem *ci, GfxRect r, GfxMode mode,
     heroTrailerRelease();
     snprintf(ht.imdb, sizeof ht.imdb, "%s", ci ? ci->imdb : "");
     ht.done = 0;
+    // A new title's copy comes in up: it must not ease out of the old one's step back.
+    heroRecede = 0.0f;
   }
   if (ht.started && !heroTrailerOurs()) {
     // The player (or anything else) loaded over it. Nothing of ours to stop.
@@ -3011,6 +3114,7 @@ static void heroTrailerStep(const CatItem *ci, GfxRect r, GfxMode mode,
   } else if (ht.shown) {
     ht.reveal += dt / NV_HERO_TRAILER_FADE_MS;
     if (ht.reveal > 1.0f) ht.reveal = 1.0f;
+    if (ht.reveal >= 1.0f && !ht.fullAt) ht.fullAt = now;
   }
   heroTrailerWindow(tr);
   if (ht.reveal <= 0.0f) return;
@@ -3029,8 +3133,13 @@ static void heroTrailerStep(const CatItem *ci, GfxRect r, GfxMode mode,
                              : (vw > 2.0f && vh > 2.0f) ? vw / vh : 16.0f / 9.0f;
       if (mode == GFX_HERO_FIT) {
         float px, py;
+        GfxRect cell = gfx_tex_cell_current;
         heroTrailerPar(tr, r, &px, &py);
+        // The trailer's rect on the screen, for GFX_HERO_FIT's landing and corner
+        // pool (see heroCell in gfx.c, which does the same for the still).
+        gfx_tex_cell_current = heroTrailerCell(tr);
         gfx_rect(tr, frame, mode, 0, px, py, 0, 0, 0, 0, rv);
+        gfx_tex_cell_current = cell;
       } else {
         heroArtDraw(tr, frame, mode, rv);
       }
@@ -3044,11 +3153,14 @@ static void heroTrailerStep(const CatItem *ci, GfxRect r, GfxMode mode,
     // trailer's rect, since outside it the still was already faded above.
     gfx_hole(tr);
     { float px = 0.0f, py = 0.0f;
+      GfxRect cell = gfx_tex_cell_current;
       if (mode == GFX_HERO_FIT) heroTrailerPar(tr, r, &px, &py);
+      gfx_tex_cell_current = heroTrailerCell(tr);
       gfx_rect(tr, 0, GFX_HERO_VEIL,
                mode == GFX_HERO_FIT ? (tr.w < r.w - 0.5f ? 3.0f : 2.0f)
                                     : mode == GFX_HERO_FULL ? 1.0f : 0.0f,
-               px, py, 0, 0, 0, 0, 1.0f); }
+               px, py, 0, 0, 0, 0, 1.0f);
+      gfx_tex_cell_current = cell; }
     if (rv < 0.999f) {
       float bgA = 1.0f - rv;
       if (r.x > tr.x)
@@ -3066,6 +3178,23 @@ static void heroTrailerStep(const CatItem *ci, GfxRect r, GfxMode mode,
       }
       gfx_no_crop();
     } }
+}
+
+// THE COPY'S STEP BACK (heroRecede). It goes back once the trailer has stood at
+// full strength for NV_HERO_RECEDE_AFTER_MS with no key pressed, and it comes up
+// again on a key, at the trailer's end (eos: the still is dissolving back), or the
+// moment the trailer is not ours any more.
+#define NV_HERO_RECEDE_AFTER_MS  3000u
+#define NV_HERO_RECEDE_MS         450.0f
+static void heroRecedeStep(Uint32 now) {
+  static Uint32 tick;
+  float dt = tick ? (float)(now - tick) / 1000.0f : 0.0f;
+  Uint32 since = ht.fullAt > heroWakeAt ? ht.fullAt : heroWakeAt;
+  int on = heroTrailerOurs() && ht.fullAt && video_eos_count() == ht.eos &&
+           now - since >= NV_HERO_RECEDE_AFTER_MS;
+  tick = now;
+  heroRecede = settings_animations_reduced() ? (on ? 1.0f : 0.0f)
+             : anim_ramp(heroRecede, on ? 1.0f : 0.0f, dt, NV_HERO_RECEDE_MS);
 }
 
 static void drawHero(Uint32 now, float output) {
@@ -3110,7 +3239,10 @@ static void drawHero(Uint32 now, float output) {
   // through at (1-a)(1-b) and the screen dims in the middle — the arithmetic
   // detail.c's notes describe. The backdrop's own ramp reaches 1 at 0.126, so that
   // is where this one begins.
-  if (detail_shared_origin()) aArt *= homeHandover(output);
+  // The same for the player out of Continue watching: player_draw_under is the
+  // picture underneath then.
+  if (detail_shared_origin() || player_home_progress() > 0.0f)
+    aArt *= homeHandover(output);
   drawHeroLeaving(anim_smooth(famFade));
   // Cleared every frame and filled in by whichever branch draws: a family that puts no
   // art on screen this frame leaves it empty, and the next handover then correctly has
@@ -3540,6 +3672,7 @@ static void drawHero(Uint32 now, float output) {
   //
   // Drawn even at alpha 0: this is the call that ASKS text.c for the lines, and
   // without it the block could never become ready.
+  heroRecedeStep(SDL_GetTicks());
   (void)drawHeroCopy(ci, anim_smooth(heroCopy) * aText * famIn * (1.0f - anim_smooth(footHideCopy)),
                      slideDownCopy, full, 0);
 
@@ -4118,6 +4251,9 @@ void home_draw(Uint32 now) {
   const float dimScreen = gfx_dim_group;
   drawBackground();
   float pd = detail_progress();
+  // PLAYING STRAIGHT FROM HERE takes the same exit the title screen does: the hero
+  // grows to full screen, the copy and rows go down, on the player's entry spring.
+  { float pp = player_home_progress(); if (pp > pd) pd = pp; }
   if (settings_hero_on()) drawHero(now, pd);
 
   // THE DETAIL OPENING: the rows GO DOWN and fade; the background art stays.
@@ -4203,19 +4339,9 @@ void home_draw(Uint32 now) {
         TxtLine ai=txt_line(TXT_HERO_META,"AI-powered",183,192,219,255);
         txt_draw(ai,settings_content_x()+tl.w+22,y+(tl.h-ai.h)*.5f);
       }
-      if (focus.row == r) {
-        char pos[32];
-        // THE ELLIPSIS IS THE ONLY SIGN THE ROW IS STILL GROWING. Standing on the
-        // last poster of a row whose next page is in flight, the remote does
-        // nothing for a second or two; without this the row reads as finished and
-        // the owner walks away from titles that are about to arrive.
-        if (disc_row_loading(rows[r].key))
-          snprintf(pos, sizeof pos, "%d / %d \xe2\x80\xa6", focus.column + 1, rows[r].n);
-        else
-          snprintf(pos, sizeof pos, "%d / %d", focus.column + 1, rows[r].n);
-        TxtLine lp = txt_line(TXT_HERO_META, pos, 186, 191, 202, 255);
-        txt_draw(lp, NV_SCREEN_W - NV_HOME_SAFE_RIGHT - lp.w, y + (tl.h - lp.h)*.5f);
-      }
+      // NO "3 / 12" COUNTER at the row's right end any more (2026-12): it read as a
+      // stray number over the hero's art. Its ellipsis was the one sign that a row
+      // was still fetching its next page; the row now just grows when it lands.
       if (kind == ROW_CATALOGS) {
         drawShortcuts(r, cardY);
         drawPaddles(r, cardY, heightOf(kind), lw, step);
@@ -4357,7 +4483,7 @@ void home_draw(Uint32 now) {
               if(tx){gfx_tex_aspect_current=tex_aspect(pa);gfx_rect(pr,tx,GFX_CARD,0,0,0,.055f,1,1,1,1);gfx_tex_aspect_current=0;}
               else drawArtAbsent(pr,.055f,pa,it,1);
             }
-            txt_draw(txt_line(TXT_CAPTION,"TOP 100   ·   Explore the first 10",242,235,248,255),px+24,py+h-42);
+            txt_draw(txt_line(TXT_CAPTION,"TOP 100   /   Explore the first 10",242,235,248,255),px+24,py+h-42);
             if(focus.row==r)hasItemFocus=0;
             continue;
           }

@@ -11,17 +11,24 @@
 // The network: subtitle_load downloads whatever `served` holds.
 static const char *served;
 static long servedSize;
+static int downloads;   // how many times the "network" was asked
 char *net_download_bin(const char *url, int seconds, long *n) {
   char *b = malloc((size_t)servedSize + 1);
   (void)url; (void)seconds;
+  __atomic_add_fetch(&downloads, 1, __ATOMIC_SEQ_CST);
   memcpy(b, served, (size_t)servedSize); b[servedSize] = 0;
   *n = servedSize;
   return b;
 }
 
+// Each load its own address: subtitle files are cached by address, and the
+// tests serve a different body every time.
+static char lastUrl[64];   // the address of the latest load
 static void load(const char *body, long n, const char *language) {
+  static int nth;
   served = body; servedSize = n;
-  subtitle_load("https://subs.example/x", language);
+  snprintf(lastUrl, sizeof lastUrl, "https://subs.example/%d", ++nth);
+  subtitle_load(lastUrl, language);
   for (int i = 0; i < 200 && !subtitle_ready(); i++) usleep(5000);
   assert(subtitle_ready());
 }
@@ -145,7 +152,7 @@ static void testKind(void) {
   assert(!subtitle_kind("https://x/file/123", 0));
   // Learned from the load, then answered without a fetch.
   load(ssa, (long)strlen(ssa), "eng");
-  assert(!strcmp(subtitle_kind("https://subs.example/x", 0), "SSA"));
+  assert(!strcmp(subtitle_kind(lastUrl, 0), "SSA"));
   subtitle_off();
   // A probe answers on a later call.
   served = "1\n00:00:01,000 --> 00:00:02,000\nx\n"; servedSize = (long)strlen(served);
@@ -225,7 +232,28 @@ static void testCharset(void) {
   puts("Charset decoding: ok");
 }
 
+// A subtitle file is downloaded once: the probe that tells SRT from VTT, the
+// load that follows, and choosing it again all share one download.
+static void testOnce(void) {
+  static const char srt[] = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+  const char *url = "https://subs.example/once.php?id=7";
+  served = srt; servedSize = (long)strlen(srt);
+  downloads = 0;
+  assert(!subtitle_kind(url, 1));                        // probe queued
+  for (int i = 0; i < 200 && !subtitle_kind(url, 0); i++) usleep(5000);
+  assert(subtitle_kind(url, 0) && !strcmp(subtitle_kind(url, 0), "SRT"));
+  for (int k = 0; k < 3; k++) {
+    unsigned before = subtitle_ready();
+    subtitle_load(url, "en");
+    for (int i = 0; i < 200 && subtitle_ready() == before; i++) usleep(5000);
+    assert(subtitle_ready() != before);
+  }
+  assert(downloads == 1);
+  puts("Download once: ok");
+}
+
 int main(void) {
+  testOnce();
   testAss();
   testLayout();
   testSrtTags();

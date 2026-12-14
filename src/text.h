@@ -208,6 +208,14 @@ typedef enum {
   TXT_SRCP_PRIMARY,  // Save and load                        21 / 600
   TXT_SRCP_GHOST,    // Cancel                               21 / 500
   TXT_NEXT_BTN,      // the Up next card's "Next episode in 9" 24 / 500
+  // The hero's resume line (2026-12 "H1" redesign). APPENDED, like the rest.
+  TXT_HERO_META_B,   // "S1 E1 Pilot" leading the hero's meta 21 / 700
+  TXT_HERO_RESUME,   // "Resume" before the hero's progress   22 / 700
+  // The sources sheet's resolution cell and its badges (2026-12). APPENDED.
+  TXT_SRC_RES,       // "4K" in the resolution cell           38 / 700
+  TXT_SRC_RES_S,     // "1080p" in the resolution cell        28 / 700
+  TXT_SRC_RANGE,     // "DOLBY VISION" under it               13 / 700
+  TXT_SRC_BADGE,     // REMUX / the cut, in the chip row      16 / 700
   TXT_NFONTS
 } TxtStyle;
 

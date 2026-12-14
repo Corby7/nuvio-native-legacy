@@ -1,5 +1,6 @@
 // The Search screen, in the shape of NuvioWeb's: a wide text field at the top
-// and horizontal rows of results under it, one row per addon catalogue.
+// and horizontal rows of results under it: every addon's answers pooled into
+// one Movies row and one Series row, with text suggestions while typing.
 //
 // A TV has no physical keyboard, so ALL text entry goes through something. The
 // web app on this same TV hands that job to the SYSTEM — it puts an <input> on

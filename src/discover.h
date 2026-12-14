@@ -156,6 +156,9 @@ int  disc_search_item(int i, CatItem *dst);
 // first catalogue to answer appears straight away, instead of the screen waiting
 // on the slowest of ten.
 int  disc_search_n_targets(void);
+// Goes up each time the addons' manifests have been read and the search targets
+// rebuilt. A term searched before that has to be sent again.
+int  disc_search_targets_generation(void);
 const char *disc_search_target_title(int target);   // "Movies", "Series"
 const char *disc_search_target_addon(int target);    // "Cinemeta", "Xperience"
 // The CATALOGUE behind a search row, for the "See All" button at the end of it.
@@ -166,6 +169,26 @@ const char *disc_search_target_kind(int target);   // "movie" | "series"
 const char *disc_search_target_id(int target);
 int  disc_search_target_n(int target, const char *term);
 int  disc_search_target_item(int target, int i, CatItem *dst);
+// Only what the search screen ranks and suggests by — name, id, the meta line
+// ("2024  ·  2h 46min") — without copying a whole CatItem for every result of
+// every addon on every key.
+int  disc_search_target_brief(int target, int i, char *title, size_t titleSize,
+                              char *id, size_t idSize, char *meta, size_t metaSize);
+// IMDb's popularity position for a title (1 = the most popular) when the IMDb
+// suggestion box returned it for `term`, else 0. Only IMDb ids ("tt...").
+int  disc_search_popularity(const char *term, const char *id);
+// IMDb's suggestion box for `term`, which the search screen's dropdown lists:
+// films and series only, in IMDb's order. -1 while there is no answer for the
+// term (not asked yet, in flight, or the request failed).
+int  disc_imdb_suggest_n(const char *term);
+int  disc_imdb_suggest(const char *term, int i, char *title, size_t titleSize,
+                       char *id, size_t idSize, char *kind, size_t kindSize, int *year);
+// Cinemeta on request: also search its movie and series catalogues for the
+// CURRENT term (the next term goes back to the owner's addons alone). Available
+// when the owner's search targets do not already include Cinemeta.
+int  disc_search_more_available(void);
+int  disc_search_more_on(void);
+void disc_search_more(void);
 // Goes up with every new term. Anything that keeps a focus position between
 // frames should readjust when this number changes.
 int  disc_search_generation(void);

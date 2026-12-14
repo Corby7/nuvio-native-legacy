@@ -55,6 +55,11 @@ typedef struct {
   char source[8];    // "REMUX", "BLURAY", "WEB-DL", "WEBRIP", "HDTV", "HDRIP", "DVD", "CAM"
   char audio[16];    // "ATMOS 7.1", "DTS-HD 5.1", "EAC3 5.1"
   char codec[8];     // "HEVC", "AV1", "H.264"
+  // THE CUT, when the release names one: "SUPERFAN", "EXTENDED", "DIRECTOR'S
+  // CUT", "UNCUT"... Empty is the standard version, which is what almost every
+  // file is. Read off the same blob as the chips (stream_parse.c, editionOf),
+  // so a file that does not SAY it is the Superfan cut is never taken for one.
+  char edition[20];
   int  seeders;      // torrent swarm size
   int  cached;       // 1 = ready to stream now, which the sheet calls "Instant"
   // 1 = a torrent that has to be fetched. IT IS THE ONLY ROW WHERE THE SEED
@@ -63,7 +68,20 @@ typedef struct {
   // to skip the one place it decides whether the thing will play at all.
   int  p2p;
   float mbps;        // the video bitrate; see stream_sheet_runtime
-  int  tier;         // 0 POOR, 1 FAIR, 2 GOOD, 3 BEST — the segmented bar
+  float mbpsSaid;    // the bitrate the ADDON stated; 0 when it was worked out
+  // -1 UNRATED (neither a resolution nor a source is known), 0 POOR, 1 FAIR,
+  // 2 GOOD, 3 BEST. See stream_rank.
+  int  tier;
+  // THE FILE'S OWN LENGTH, in seconds, read off its header while the sheet is up
+  // (streams.c, the duration probe). 0 until then, and for good on a torrent, an
+  // MP4 or a server that will not answer a range request. `probe` is that read's
+  // state: 0 not tried, 1 in flight, 2 done (with or without an answer).
+  int  durS;
+  int  probe;
+  // Where the row stood in ADDON ORDER: the addon's place among the addons, then
+  // its place in that addon's answer. The sheet sorts by quality; this breaks
+  // ties in the automatic pick the way addon order always did.
+  int  order;
 
   // behaviorHints.bingeGroup: the label an addon puts on every stream it
   // considers THE SAME SOURCE from one episode to the next. What sourcepref.c
@@ -95,6 +113,9 @@ typedef struct {
 // it be derived, then sets `tier`. Safe to call repeatedly: a bitrate the addon
 // stated itself is never overwritten.
 void stream_rank(Stream *s, int runtimeSeconds);
+// The picture height a release name states — "2160p", "4K", "FHD", "HD",
+// "1920x1080" and the rest — or 0 when it says none. Exposed for the tests.
+int stream_height_of(const char *text);
 
 // Network-free parser: the caller frees *output. Returns -1 if the allocation fails.
 int stream_parse(const char *json, const char *provider, Stream **output);
@@ -115,14 +136,16 @@ int stream_sheet_reload(void);
 
 // Replaces the current title's list. Call when the addons answer.
 void stream_set_list(const Stream *list, int n);
-// Inserts one addon's rows at position `at` (clamped to the end), keeping every
-// index held into the list — the current source, the remembered one, the
-// sheet's cursor and a pick not yet consumed — on the row it pointed at. The
+// Inserts one addon's rows, each at its place by quality (the list is kept best
+// first), keeping every index held into the list — the current source, the
+// remembered one, the sheet's cursor and a pick not yet consumed — on the row
+// it pointed at. `addon` is the addon's index among the addons: it only breaks
+// ties in the automatic pick, the way addon order always did. The
 // addons answer one at a time and the list grows as they do, so the sheet fills
 // in while the slow one is still out, instead of showing nothing until it gives
 // up. Returns how many rows went in (torrents with no debrid key are dropped).
 // UI thread only, and never while a verification is reading the list.
-int  stream_insert(int at, const Stream *list, int n);
+int  stream_insert(int addon, const Stream *list, int n);
 int  stream_n(void);
 const Stream *stream_item(int i);
 
@@ -159,8 +182,33 @@ unsigned stream_list_gen(void);
 // into the previous list would point at some other source of the next episode.
 void stream_prefer(int index);
 
+// --- the version (the cut) ---------------------------------------------------
+//
+// THE CUT IS A PREFERENCE, NEVER A GUESS. A title with sources in more than one
+// version (The Office's Superfan episodes, which releases call "Extended Cut",
+// beside the broadcast ones; a film's Extended beside its theatrical) gets a
+// version pill on the hero (detail.c), and the one chosen is remembered per
+// title (sourcepref.c). Every other title, nearly all of them, sees none of it.
+
+// How many DIFFERENT versions the list holds, the standard one counted when any
+// row has none. Under 2 there is nothing to choose.
+int  stream_versions(void);
+// Version `k` of the list, standard first as "STANDARD", into `out`, with how
+// many rows carry it in *count. Returns how many versions there are, so k = -1
+// just counts them.
+int  stream_version_at(int k, char *out, int size, int *count);
+// The version the automatic rule should favour: a word as Stream.edition holds
+// it, "STANDARD" for the rows with none, or NULL / "" for no preference.
+void stream_want_edition(const char *word);
+// The row Play would try first right now: the remembered one, else the score's.
+// -1 on an empty list.
+int  stream_will_play(void);
+
 // --- source sheet (the list that rises over the player/detail screen) ---
 void stream_sheet_open(void);
+// A version tab chosen in the sheet (Sources tabs: Versions), once: "STANDARD",
+// a cut's word, or "" for All.
+int stream_sheet_chose_version(char *out, int size);
 int  stream_sheet_is_open(void);
 // How far in the sheet is, 0..1, on its own opening curve — what the screen
 // behind it fades its chrome out by.

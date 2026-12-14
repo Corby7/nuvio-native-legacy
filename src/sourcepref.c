@@ -175,17 +175,23 @@ static char *field(char **p) {
 }
 
 static void save(void) {
-  size_t cap = (size_t)SOURCEPREF_MAX * 560u + 64u;
+  size_t cap = (size_t)SOURCEPREF_MAX * 680u + 64u;
   char *buf = malloc(cap);
   size_t k = 0;
   int i;
   if (!buf) return;
   k += (size_t)snprintf(buf + k, cap - k, "# nuvio sources v1\n");
+  // The version is an EIGHTH field, after the bingeGroup: a file written before
+  // it existed reads back with none, and one written now loses only the version
+  // if an older build reads it (its bingeGroup takes the rest of the line).
   for (i = 0; i < nTab && k + 1 < cap; i++)
-    k += (size_t)snprintf(buf + k, cap - k, "%s\t%lld\t%d\t%s\t%s\t%s\t%s\n",
+    k += (size_t)snprintf(buf + k, cap - k,
+                          "%s\t%lld\t%d\t%s\t%s\t%s\t%s\t%s\t%lld\t%s\t%d\t%d\t%lld\t%s\n",
                           table[i].id, table[i].whenS, table[i].height,
                           table[i].audio, table[i].provider, table[i].label,
-                          table[i].bingeGroup);
+                          table[i].bingeGroup, table[i].edition, table[i].editionWhenS,
+                          table[i].played, table[i].playedSeason, table[i].playedEpisode,
+                          table[i].playedWhenS, table[i].seen);
   data_write(fileOf(loadedProfile), buf);
   free(buf);
 }
@@ -201,7 +207,8 @@ static void load(void) {
   b = data_read(fileOf(profile));
   if (!b) return;
   for (line = b; line && *line && nTab < SOURCEPREF_MAX; line = next) {
-    char *p, *id, *when, *height, *audio, *provider, *label, *binge;
+    char *p, *id, *when, *height, *audio, *provider, *label, *binge, *edition;
+    char *edWhen, *played, *pS, *pE, *pWhen, *seen;
     char *end = strchr(line, '\n');
     next = end ? end + 1 : NULL;
     if (end) *end = 0;
@@ -213,8 +220,18 @@ static void load(void) {
     audio    = field(&p);
     provider = field(&p);
     label    = field(&p);
-    binge    = p ? p : (char *)"";
-    if (strncmp(id, "tt", 2) || !provider[0]) continue;
+    binge    = field(&p);
+    edition  = field(&p);
+    edWhen   = field(&p);
+    played   = field(&p);
+    pS       = field(&p);
+    pE       = field(&p);
+    pWhen    = field(&p);
+    seen     = p ? p : (char *)"";
+    // A line with no provider is a title whose VERSION is all there is to keep:
+    // chosen on the hero's pill, played in, or seen there.
+    if (strncmp(id, "tt", 2) ||
+        (!provider[0] && !edition[0] && !played[0] && !seen[0])) continue;
     { SourcePref *f = &table[nTab++];
       memset(f, 0, sizeof *f);
       snprintf(f->id, sizeof f->id, "%s", id);
@@ -222,6 +239,13 @@ static void load(void) {
       snprintf(f->provider, sizeof f->provider, "%s", provider);
       snprintf(f->label, sizeof f->label, "%s", label);
       snprintf(f->bingeGroup, sizeof f->bingeGroup, "%s", binge);
+      snprintf(f->edition, sizeof f->edition, "%s", edition);
+      snprintf(f->played, sizeof f->played, "%s", played);
+      snprintf(f->seen, sizeof f->seen, "%s", seen);
+      f->editionWhenS = atoll(edWhen);
+      f->playedSeason = atoi(pS);
+      f->playedEpisode = atoi(pE);
+      f->playedWhenS = atoll(pWhen);
       f->whenS = atoll(when);
       f->height = atoi(height); }
   }
@@ -283,12 +307,31 @@ int sourcepref_store(const char *id, const Stream *s) {
   sourcepref_audio(s, fresh.audio, sizeof fresh.audio);
   fresh.height = s->height;
   fresh.whenS = (long long)time(NULL);
+  // THE VERSION ONLY WHEN THERE WAS ONE TO CHOOSE. A pick from a list with a
+  // single cut says nothing about cuts, so it keeps whatever was remembered.
+  if (stream_versions() >= 2)
+    snprintf(fresh.edition, sizeof fresh.edition, "%s",
+             s->edition[0] ? s->edition : "STANDARD");
   clean(fresh.provider);
   clean(fresh.label);
   clean(fresh.audio);
   clean(fresh.bingeGroup);
 
   k = find(base);
+  if (fresh.edition[0]) fresh.editionWhenS = fresh.whenS;
+  // What this pick does not speak to stays as it was.
+  if (k >= 0) {
+    if (!fresh.edition[0]) {
+      snprintf(fresh.edition, sizeof fresh.edition, "%s", table[k].edition);
+      fresh.editionWhenS = table[k].editionWhenS;
+    } else if (!strcmp(fresh.edition, table[k].edition))
+      fresh.editionWhenS = table[k].editionWhenS;
+    snprintf(fresh.played, sizeof fresh.played, "%s", table[k].played);
+    fresh.playedSeason = table[k].playedSeason;
+    fresh.playedEpisode = table[k].playedEpisode;
+    fresh.playedWhenS = table[k].playedWhenS;
+    snprintf(fresh.seen, sizeof fresh.seen, "%s", table[k].seen);
+  }
   if (k < 0) {
     if (nTab >= SOURCEPREF_MAX) {
       // Full: the oldest goes. Never fail to store — the alternative is a table
@@ -304,6 +347,7 @@ int sourcepref_store(const char *id, const Stream *s) {
              !strcmp(table[k].audio, fresh.audio) &&
              !strcmp(table[k].bingeGroup, fresh.bingeGroup) &&
              !strcmp(table[k].label, fresh.label) &&
+             !strcmp(table[k].edition, fresh.edition) &&
              table[k].height == fresh.height && !expired(&table[k])) {
     return 0;   // the same pick again: no rewrite for a timestamp
   }
@@ -326,6 +370,16 @@ static int score(const Stream *s, const SourcePref *p) {
   return n;
 }
 
+// A remembered VERSION narrows both layers: the same bingeGroup or the same
+// addon in another cut is not the source that was chosen.
+// The cut the current pick is made in (sourcepref_pick_as).
+static const char *pickCut = "";
+static int sameCut(const Stream *s, const SourcePref *p) {
+  (void)p;
+  if (!pickCut[0]) return 1;
+  return !strcmp(s->edition, strcmp(pickCut, "STANDARD") ? pickCut : "");
+}
+
 static int byBinge(const SourcePref *p) {
   int i, best = -1, bestScore = -1, total = stream_n();
   if (!p->bingeGroup[0]) return -1;
@@ -333,6 +387,7 @@ static int byBinge(const SourcePref *p) {
     const Stream *s = stream_item(i);
     int sc;
     if (!s || !s->bingeGroup[0] || strcmp(s->bingeGroup, p->bingeGroup)) continue;
+    if (!sameCut(s, p)) continue;
     sc = score(s, p);
     // `>` and not `>=`: on a tie the FIRST in the list stays, the addon's order.
     if (sc > bestScore) { bestScore = sc; best = i; }
@@ -373,6 +428,7 @@ static int byAudio(const SourcePref *p) {
       char t[SOURCEPREF_AUDIO];
       int sc;
       if (!s || !s->provider[0] || strcasecmp(s->provider, p->provider)) continue;
+      if (!sameCut(s, p)) continue;
       sourcepref_audio(s, t, sizeof t);
       if (pass == 0 ? strcmp(t, p->audio) != 0 : !containsMarks(t, p->audio)) continue;
       sc = score(s, p);
@@ -382,12 +438,127 @@ static int byAudio(const SourcePref *p) {
   return best;
 }
 
-int sourcepref_has(const char *id) { return ofTitle(id) != NULL; }
+int sourcepref_has(const char *id) {
+  const SourcePref *p = ofTitle(id);
+  // A version alone is not a source to wait for: the walk can start on a partial
+  // list and the bonus finds the cut among what has landed.
+  return p != NULL && p->provider[0];
+}
+
+const char *sourcepref_edition(const char *id) {
+  const SourcePref *p = ofTitle(id);
+  return p ? p->edition : "";
+}
+
+// A row for this title, made if there is none (the oldest goes when full).
+static int rowFor(const char *base) {
+  int k = find(base);
+  if (k >= 0) return k;
+  if (nTab >= SOURCEPREF_MAX) {
+    int i, old = 0;
+    for (i = 1; i < nTab; i++)
+      if (table[i].whenS < table[old].whenS) old = i;
+    k = old;
+  } else k = nTab++;
+  memset(&table[k], 0, sizeof table[k]);
+  snprintf(table[k].id, sizeof table[k].id, "%s", base);
+  table[k].whenS = (long long)time(NULL);
+  return k;
+}
+
+const char *sourcepref_edition_for(const char *id, int season, int episode) {
+  const SourcePref *p = ofTitle(id);
+  if (!p) return "";
+  if (p->played[0] && p->playedSeason == season && p->playedEpisode == episode &&
+      p->playedWhenS >= p->editionWhenS)
+    return p->played;
+  return p->edition;
+}
+
+const char *sourcepref_played_cut(const char *id, int season, int episode) {
+  const SourcePref *p = ofTitle(id);
+  if (p && p->played[0] && p->playedSeason == season && p->playedEpisode == episode)
+    return p->played;
+  return "";
+}
+
+void sourcepref_played(const char *id, int season, int episode, const char *cut) {
+  char base[24];
+  int k;
+  if (!cut || !cut[0]) return;
+  load();
+  baseId(id, base, sizeof base);
+  if (!base[0]) return;
+  k = find(base);
+  if (k >= 0 && !strcmp(table[k].played, cut) && table[k].playedSeason == season &&
+      table[k].playedEpisode == episode) {
+    table[k].playedWhenS = (long long)time(NULL);   // not worth a write on its own
+    return;
+  }
+  k = rowFor(base);
+  snprintf(table[k].played, sizeof table[k].played, "%s", cut);
+  table[k].playedSeason = season;
+  table[k].playedEpisode = episode;
+  table[k].playedWhenS = (long long)time(NULL);
+  save();
+  printf("[source] %s S%dE%d played in %s\n", base, season, episode, cut);
+}
+
+const char *sourcepref_seen(const char *id) {
+  const SourcePref *p = ofTitle(id);
+  return p ? p->seen : "";
+}
+
+void sourcepref_store_seen(const char *id, const char *word) {
+  char base[24];
+  int k;
+  if (!word || !word[0]) return;
+  load();
+  baseId(id, base, sizeof base);
+  if (!base[0]) return;
+  k = find(base);
+  if (k >= 0 && !strcmp(table[k].seen, word)) return;
+  k = rowFor(base);
+  snprintf(table[k].seen, sizeof table[k].seen, "%s", word);
+  save();
+}
+
+int sourcepref_store_edition(const char *id, const char *word) {
+  char base[24];
+  int k;
+  if (!word) word = "";
+  load();
+  baseId(id, base, sizeof base);
+  if (!base[0]) return 0;
+  k = find(base);
+  if (k >= 0 && !strcmp(table[k].edition, word)) return 0;
+  if (k < 0 && !word[0]) return 0;
+  k = rowFor(base);
+  snprintf(table[k].edition, sizeof table[k].edition, "%s", word);
+  table[k].whenS = (long long)time(NULL);
+  // Strictly after any resume point saved this second: a choice made now wins.
+  table[k].editionWhenS = table[k].whenS + 1;
+  // "All" on a line that only ever held a version leaves nothing to keep.
+  if (!table[k].provider[0] && !table[k].edition[0] && !table[k].played[0] &&
+      !table[k].seen[0]) {
+    memmove(&table[k], &table[k + 1], sizeof table[0] * (size_t)(nTab - k - 1));
+    nTab--;
+  }
+  save();
+  printf("[source] version for %s: %s\n", base, word[0] ? word : "(any)");
+  return 1;
+}
 
 int sourcepref_pick(const char *id) {
   const SourcePref *p = ofTitle(id);
+  return sourcepref_pick_as(id, p ? p->edition : "");
+}
+
+int sourcepref_pick_as(const char *id, const char *cut) {
+  const SourcePref *p = ofTitle(id);
   int best;
-  if (!p) return -1;
+  pickCut = cut ? cut : "";
+  if (!p || !p->provider[0]) return -1;
   best = byBinge(p);
   if (best >= 0) {
     printf("[source] preferred for %s at %d by bingeGroup (%s)\n", p->id, best, p->bingeGroup);

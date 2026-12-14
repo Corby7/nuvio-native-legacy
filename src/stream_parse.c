@@ -240,8 +240,126 @@ static void serviceOf(const char *name, char *out, size_t cap) {
   // then falls back to the addon, which is the honest answer.
   out[o] = 0;
 }
+// THE CUT, out of the release name. Release names write a phrase every way there
+// is ("Directors.Cut", "Director's Cut", "DIRECTORS_CUT"), so the blob is first
+// folded to lower-case words split by single spaces, apostrophes dropped, and the
+// phrases are then looked for as whole words. Only what a release says in so many
+// words counts: no runtime guessing, no abbreviations like "DC" that also mean
+// other things. The first match in this order wins, so "Extended Director's Cut"
+// reads as the director's.
+static void editionOf(Stream *s, const char *text) {
+  static const struct { const char *phrase, *word; } CUTS[] = {
+    { "superfan",          "SUPERFAN" },
+    { "super fan",         "SUPERFAN" },
+    { "directors cut",     "DIRECTOR'S CUT" },
+    { "directors edition", "DIRECTOR'S CUT" },
+    { "final cut",         "FINAL CUT" },
+    { "ultimate cut",      "ULTIMATE" },
+    { "ultimate edition",  "ULTIMATE" },
+    { "extended",          "EXTENDED" },
+    { "uncensored",        "UNCENSORED" },
+    { "uncut",             "UNCUT" },
+    { "unrated",           "UNRATED" },
+    { "theatrical",        "THEATRICAL" },
+    { "imax",              "IMAX" },
+  };
+  char flat[4096];
+  size_t k = 0, i;
+  int space = 1;
+  s->edition[0] = 0;
+  for (; *text && k < sizeof flat - 2; text++) {
+    unsigned char c = (unsigned char)*text;
+    if (c == '\'') continue;
+    // The typographic apostrophe, U+2019, as "Director’s Cut" is often typed.
+    if (c == 0xE2 && (unsigned char)text[1] == 0x80 && (unsigned char)text[2] == 0x99) {
+      text += 2; continue;
+    }
+    if (isalnum(c)) { flat[k++] = (char)tolower(c); space = 0; }
+    else if (!space) { flat[k++] = ' '; space = 1; }
+  }
+  flat[k] = 0;
+  for (i = 0; i < sizeof CUTS / sizeof *CUTS; i++)
+    if (token(flat, CUTS[i].phrase)) {
+      snprintf(s->edition, sizeof s->edition, "%s", CUTS[i].word);
+      return;
+    }
+}
+
+// A WORD AT THE FRONT OF A RUN: not preceded by a letter or digit, and not
+// followed by a LETTER. Release names glue the channel count onto the codec —
+// "AAC5.1", "DTS5.1" — and `token`, which wants a non-alnum on both sides, read
+// neither, so those rows came out with no audio at all.
+static int lead(const char *s, const char *t) {
+  size_t n = strlen(t);
+  const char *p;
+  for (p = s; *p; p++)
+    if ((p == s || !isalnum((unsigned char)p[-1])) && !strncasecmp(p, t, n) &&
+        !isalpha((unsigned char)p[n])) return 1;
+  return 0;
+}
+
+// A RESOLUTION NUMBER, and not the same digits inside another number. `contains`
+// read "1720 MB" as 720p and would read "10800" as 1080p; a size printed in MB
+// with no resolution anywhere in the name was then labelled 720p. The digits
+// must stand alone (no digit either side) and must not be a size ("720 MB").
+static int numTok(const char *s, const char *num) {
+  size_t n = strlen(num);
+  const char *p;
+  for (p = s; (p = strstr(p, num)); p++) {
+    const char *q = p + n;
+    if (p > s && isdigit((unsigned char)p[-1])) continue;
+    // The decimals of a number ("1.720 GB"), but not a dotted release name, where
+    // the dot follows a year ("Film.2024.1080p") or an episode ("S01E01.1080p"):
+    // a run of one to three digits that does not hang off a letter.
+    if (p - s >= 2 && (p[-1] == '.' || p[-1] == ',') && isdigit((unsigned char)p[-2])) {
+      const char *d = p - 2;
+      while (d > s && isdigit((unsigned char)d[-1])) d--;
+      if (p - 1 - d <= 3 && (d == s || !isalpha((unsigned char)d[-1]))) continue;
+    }
+    if (isdigit((unsigned char)*q)) continue;
+    while (*q == ' ') q++;
+    if (!strncasecmp(q, "mb", 2) || !strncasecmp(q, "gb", 2) || !strncasecmp(q, "kb", 2) ||
+        !strncasecmp(q, "mib", 3) || !strncasecmp(q, "gib", 3)) continue;
+    return 1;
+  }
+  return 0;
+}
+
+// "HD" ON ITS OWN, which is how MediaFusion and some Comet setups name 720p —
+// but not the HD of "DTS-HD" or "DTS HD MA", which is audio.
+static int hdWord(const char *s) {
+  const char *p;
+  for (p = s; *p; p++) {
+    if (strncasecmp(p, "hd", 2) || isalnum((unsigned char)p[2])) continue;
+    if (p > s && (isalnum((unsigned char)p[-1]) || p[-1] == '-')) continue;
+    if (p - s >= 4 && !strncasecmp(p - 4, "dts", 3)) continue;
+    return 1;
+  }
+  return 0;
+}
+
+// THE PICTURE'S HEIGHT, from whatever the addon wrote. The spellings beyond
+// "1080p" are what left rows with no resolution at all: "FHD", "UHD", "QHD",
+// "Full HD", a bare "HD", and the frame size "1920x1080" (read by its WIDTH, so a
+// scope film's "1920x800" is still a 1080p release).
+int stream_height_of(const char *t) {
+  if (!t || !t[0]) return 0;
+  if (numTok(t, "2160") || token(t, "4k") || token(t, "uhd") || contains(t, "3840x")) return 2160;
+  if (numTok(t, "1440") || token(t, "qhd") || contains(t, "2560x")) return 1440;
+  if (numTok(t, "1080") || token(t, "fhd") || contains(t, "full hd") ||
+      contains(t, "fullhd") || contains(t, "1920x")) return 1080;
+  if (numTok(t, "720") || contains(t, "1280x") || hdWord(t)) return 720;
+  if (numTok(t, "480") || token(t, "576p") || token(t, "576i") || token(t, "360p") ||
+      token(t, "240p") || token(t, "sd")) return 480;
+  // A DVD is standard definition whether or not it says so.
+  if (token(t, "dvdrip") || token(t, "dvd")) return 480;
+  return 0;
+}
+
 static void tokens(Stream *s, const char *text) {
   const char *fmt = "", *ch = "";
+
+  editionOf(s, text);
 
   if (s->height >= 2160)      snprintf(s->res, sizeof s->res, "4K");
   else if (s->height >= 1440) snprintf(s->res, sizeof s->res, "1440p");
@@ -269,6 +387,9 @@ static void tokens(Stream *s, const char *text) {
            contains(text, "web.dl"))       snprintf(s->source, sizeof s->source, "WEB-DL");
   else if (contains(text, "webrip") || contains(text, "web-rip"))
                                            snprintf(s->source, sizeof s->source, "WEBRIP");
+  // A bare "WEB" is how the scene names an untouched web download now
+  // ("Show.S01E01.1080p.WEB.H264-GRP"), and it read as no source at all.
+  else if (token(text, "web"))             snprintf(s->source, sizeof s->source, "WEB-DL");
   else if (token(text, "hdtv"))            snprintf(s->source, sizeof s->source, "HDTV");
   // A SCREENER is ranked with a cam: both are pre-release copies, and DVDSCR has
   // to be caught before DVDRip below or it would read as the finished disc.
@@ -285,12 +406,12 @@ static void tokens(Stream *s, const char *text) {
   else if (contains(text, "dts:x") || contains(text, "dts-x"))   fmt = "DTS-X";
   else if (contains(text, "truehd") || contains(text, "true-hd")) fmt = "TRUEHD";
   else if (contains(text, "dts-hd") || contains(text, "dtshd"))  fmt = "DTS-HD";
-  else if (token(text, "dts"))                   fmt = "DTS";
-  else if (token(text, "flac"))                  fmt = "FLAC";
+  else if (lead(text, "dts"))                    fmt = "DTS";
+  else if (lead(text, "flac"))                   fmt = "FLAC";
   else if (contains(text, "eac3") || contains(text, "e-ac-3") ||
            contains(text, "ddp") || contains(text, "dd+"))       fmt = "EAC3";
   else if (contains(text, "ac3") || contains(text, "dd5.1"))     fmt = "DD";
-  else if (token(text, "aac"))                   fmt = "AAC";
+  else if (lead(text, "aac"))                    fmt = "AAC";
   // "DDP5 1" is the same thing as "DDP5.1" — the same trap as the codec above,
   // and from the same files.
   ch = contains(text, "7.1") || contains(text, "7 1") ? "7.1" :
@@ -313,58 +434,85 @@ static void tokens(Stream *s, const char *text) {
                                           snprintf(s->codec, sizeof s->codec, "H.264");
 
   s->seeders = seedersOf(text);
-  s->mbps = mbpsOf(text);
+  s->mbps = s->mbpsSaid = mbpsOf(text);
   availability(s, text);
 }
 
-// QUALITY AS A DIRECTION, NOT A LABEL.
+// QUALITY, AS ONE WORD: BEST, GOOD, FAIR, POOR — or UNRATED.
 //
-// The bar replaces both the row of stars the aggregators send and the "Tier"
-// word the old sheet printed: neither tells you which end is good. A segmented
-// bar is ordinal by construction — more filled is better, the way signal
-// strength reads — and the word after it only removes the last doubt.
+// MEASURED against the old score (a harness over typical Torrentio, Comet and
+// MediaFusion names, 2026-12): it never read the RESOLUTION or the DYNAMIC RANGE,
+// so a 1080p remux was BEST, a 4K Dolby Vision WEB-DL with Atmos was GOOD and a
+// 4K HDR WEB-DL tied a 1080p WEB-DL at FAIR — against the owner's own rule,
+// which plays 4K DV first. It also STARTED at FAIR, so a name that said nothing
+// at all came out FAIR, and its size alone could lift it to GOOD, above a known
+// 4K. Every fact now adds up from zero, and a row with neither a resolution nor
+// a source says UNRATED instead of pretending to be average.
 //
-// FAIR is the starting point, because "watchable, compromises somewhere" is what
-// an unremarkable file is. Everything below moves off it by one step at a time,
-// and the bitrate is what separates two files that carry the same three chips —
-// two 54 GB remuxes differ by nothing else a chip can show.
+//   resolution  4K +3, 1440p/1080p +2, 720p 0, SD -2 (unknown +1)
+//   source      REMUX +3, BLURAY +2, WEB-DL +1, WEBRIP 0, HDTV/HDRIP -1, DVD -2, CAM -6
+//   range       DV +2, any HDR +1
+//   audio       lossless +1 (TrueHD, DTS-HD MA, DTS:X, FLAC, and Atmos on a disc
+//               source — on a WEB release Atmos rides on DD+, which is lossy);
+//               AAC with no surround -1
+//   bitrate     against the resolution: at "good" +1, at "high" +2, under half
+//               of good -2. A bitrate past what the resolution can carry is a
+//               SEASON PACK's size over one episode's length and is ignored.
+//   torrent     under 5 seeds it will not start: POOR whatever else it is
+//
+//   BEST >= 7, GOOD >= 5, FAIR >= 2, else POOR.
+//
+// THE BITRATE: stated by the addon (mbpsSaid) it is used as it is. Otherwise it
+// is the size over the FILE'S OWN length once the sheet has read it (durS), and
+// before that over the title's runtime — worked out once, as before, so two
+// screens that pass slightly different runtimes do not keep re-scoring the row.
 void stream_rank(Stream *s, int runtimeSeconds) {
-  int score = 2;
-  if (!s->mbps && s->sizeMB > 0 && runtimeSeconds > 0)
+  int score = 0, h = s->height;
+  float good, high, cap;
+  if (s->mbpsSaid > 0) s->mbps = s->mbpsSaid;
+  else if (s->sizeMB > 0 && s->durS > 0) s->mbps = (float)(s->sizeMB * 8.0 / s->durS);
+  else if (!s->mbps && s->sizeMB > 0 && runtimeSeconds > 0)
     s->mbps = (float)(s->sizeMB * 8.0 / runtimeSeconds);
 
-  // Remux is the top of the scale by definition — an untouched stream off the
-  // disc — so it alone can carry a row to BEST with nothing else going for it.
-  if (!strcmp(s->source, "REMUX"))                                 score += 3;
-  else if (!strcmp(s->source, "BLURAY") || !strcmp(s->source, "WEB-DL")) score += 1;
-  else if (!strcmp(s->source, "WEBRIP") || !strcmp(s->source, "HDTV") ||
-           !strcmp(s->source, "HDRIP"))                            score -= 1;
-  else if (!strcmp(s->source, "DVD"))                              score -= 2;
-  else if (!strcmp(s->source, "CAM"))                              score -= 4;
+  good = h >= 2160 ? 15.0f : h >= 1440 ? 10.0f : h >= 1080 ? 6.0f : h >= 720 ? 3.0f : h ? 1.5f : 6.0f;
+  high = h >= 2160 ? 40.0f : h >= 1440 ? 30.0f : h >= 1080 ? 20.0f : h >= 720 ? 8.0f : h ? 4.0f : 20.0f;
+  cap  = h >= 2160 ? 130.0f : h >= 1080 ? 70.0f : h ? 30.0f : 130.0f;
+  // Derived and impossible: the size is a whole season's. Shown as nothing
+  // rather than as a 121 Mbps that never existed.
+  if (!(s->mbpsSaid > 0) && s->mbps > cap) s->mbps = 0;
 
-  if (strstr(s->audio, "ATMOS") || strstr(s->audio, "TRUEHD") ||
-      strstr(s->audio, "DTS-HD") || strstr(s->audio, "DTS-X") ||
-      strstr(s->audio, "FLAC"))                                    score += 1;
-  else if (strstr(s->audio, "AAC"))                                score -= 1;
+  if (!h && !s->source[0]) { s->tier = -1; return; }
 
-  // Against the resolution, because 8 Mbps is a good 1080p and a poor 4K.
+  score += h >= 2160 ? 3 : h >= 1080 ? 2 : h >= 720 ? 0 : h ? -2 : 1;
+
+  if (!strcmp(s->source, "REMUX"))       score += 3;
+  else if (!strcmp(s->source, "BLURAY")) score += 2;
+  else if (!strcmp(s->source, "WEB-DL")) score += 1;
+  else if (!strcmp(s->source, "HDTV") || !strcmp(s->source, "HDRIP")) score -= 1;
+  else if (!strcmp(s->source, "DVD"))    score -= 2;
+  else if (!strcmp(s->source, "CAM"))    score -= 6;
+
+  if (!strcmp(s->range, "DV")) score += 2;
+  else if (s->range[0])         score += 1;
+
+  { int disc = !strcmp(s->source, "REMUX") || !strcmp(s->source, "BLURAY");
+    if (strstr(s->audio, "TRUEHD") || strstr(s->audio, "DTS-HD") || strstr(s->audio, "DTS-X") ||
+        strstr(s->audio, "FLAC") || (disc && strstr(s->audio, "ATMOS"))) score += 1;
+    else if (strstr(s->audio, "AAC") && !strstr(s->audio, "5.1") && !strstr(s->audio, "7.1"))
+      score -= 1; }
+
   if (s->mbps > 0) {
-    float good = s->height >= 2160 ? 25.0f : s->height >= 1080 ? 8.0f : 3.0f;
-    if (s->mbps >= good * 2.0f)      score += 2;
+    if (s->mbps >= high)             score += 2;
     else if (s->mbps >= good)        score += 1;
-    else if (s->mbps < good * 0.45f) score -= 2;
+    else if (s->mbps < good * 0.5f)  score -= 2;
   }
 
   // The swarm, and ONLY on a torrent: on a cached file the number is whatever
   // the aggregator last scraped and has no bearing on whether it plays.
-  if (s->p2p) {
-    if (s->seeders < 5)        score -= 3;
-    else if (s->seeders < 20)  score -= 1;
-    else if (s->seeders >= 50) score += 1;
-  }
-  if (s->height && s->height < 720) score -= 1;
+  if (s->p2p && s->seeders > 0 && s->seeders < 5) { s->tier = 0; return; }
+  if (s->p2p && s->seeders > 0 && s->seeders < 20) score -= 1;
 
-  s->tier = score >= 6 ? 3 : score >= 4 ? 2 : score >= 2 ? 1 : 0;
+  s->tier = score >= 7 ? 3 : score >= 5 ? 2 : score >= 2 ? 1 : 0;
 }
 
 // The object named `key` inside [start,end): its '{' in *obj and its end in
@@ -499,15 +647,10 @@ int stream_parse(const char *json, const char *provider, Stream **output) {
       if (!s.label[0]) snprintf(s.label, sizeof s.label, "%s", provider);
       snprintf(s.provider, sizeof s.provider, "%s", provider);
       snprintf(text, sizeof text, "%s %s %s %s", s.label, s.description, title, s.file);
-      s.height = contains(text, "2160") || token(text, "4k") || token(text, "uhd") ? 2160 :
-                 contains(text, "1440") ? 1440 : contains(text, "1080") ? 1080 :
-                 contains(text, "720") ? 720 : contains(text, "480") ? 480 :
-                 // Below 480 only as a whole "576p"/"360p" token: the bare
-                 // numbers turn up in file sizes and episode titles.
-                 token(text, "576p") || token(text, "576i") || token(text, "360p") ||
-                 token(text, "240p") ? 480 :
-                 // A DVD is standard definition whether or not it says so.
-                 token(text, "dvdrip") || token(text, "dvd") ? 480 : 0;
+      // The name first; then behaviorHints.bingeGroup, where addons that leave
+      // the quality out of the name often still keep it ("torrentio|1080p|…").
+      s.height = stream_height_of(text);
+      if (!s.height) s.height = stream_height_of(s.bingeGroup);
       s.dolbyVision = token(text, "dv") || token(text, "dovi") ||
                       contains(text, "dolby vision") || contains(text, "dolbyvision");
       s.dolbyAtmos = token(text, "atmos");

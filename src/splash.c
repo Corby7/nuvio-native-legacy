@@ -312,6 +312,7 @@ void splash_draw(Uint32 now, int ready) {
   if (!exitAt && ((ready && t >= (quiet ? 0 : T_REST)) || t >= NV_SPLASH_MAX_MS)) {
     exitAt = now;
     exitLen = quiet ? T_EXIT_QUIET : T_EXIT;
+    if (!quiet) intro_sound_dive();
     if (!ready) printf("[splash] still not ready after %d ms: going in anyway\n",
                        NV_SPLASH_MAX_MS);
   }

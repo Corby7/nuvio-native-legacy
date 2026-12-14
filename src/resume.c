@@ -131,7 +131,7 @@ void resume_draw(const CatItem *ci, GfxRect r, int baked, float focus) {
   int series = !strcmp(ci->kind, "series") && ci->episode > 0;
   int sub = series;
 
-  // THE EPISODE LINE: "S2 E4  ·  Woe's Hollow" on ONE line — the code in bold
+  // THE EPISODE LINE: "S2 E4 Woe's Hollow" on ONE line — the code in bold
   // white, the episode's name regular and dimmed after it. Picked by the owner
   // over the code as a tracked-out kicker above the title, a single dimmed style
   // for both, and a brighter or smaller line. The code is `formatEpisodeCode`: a
@@ -146,12 +146,13 @@ void resume_draw(const CatItem *ci, GfxRect r, int baked, float focus) {
     TxtLine lc = txt_line(TXT_CWC_CODE, code, 255, 255, 255, 255);
     txt_draw(lc, x, y);
     if (ci->nameEpisode[0]) {
-      char rest[160];
-      snprintf(rest, sizeof rest, "  \xC2\xB7  %s", ci->nameEpisode);
-      float room = width - (float)lc.w;
+      // NO SEPARATOR between the code and the name (2026-12): "S1 E1 Pilot", the
+      // same as the hero's meta line. The weight change already divides them.
+      float gap = NV_CW_CODE_GAP * scale;
+      float room = width - (float)lc.w - gap;
       if (room > 0.0f) {
-        TxtLine ln = txt_line_trim(TXT_CWC_SUB, rest, 255, 255, 255, 255, room);
-        txt_draw_alpha(ln, x + (float)lc.w, y, NV_CW_DIM);
+        TxtLine ln = txt_line_trim(TXT_CWC_SUB, ci->nameEpisode, 255, 255, 255, 255, room);
+        txt_draw_alpha(ln, x + (float)lc.w + gap, y, NV_CW_DIM);
       }
     }
     base -= box + NV_CW_SUB_GAP * scale;

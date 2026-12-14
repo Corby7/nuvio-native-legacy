@@ -43,6 +43,8 @@
 #include "trailers.h"
 #include "tabs.h"    // the Library's underlined tab strip, at page size
 #include "pointer.h"
+#include "addons.h"
+#include "sourcepref.h"
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>   // strcasecmp
@@ -132,6 +134,13 @@ static float velT = 0.0f;
 // hero's rect and the logo crosses the screen, without one both would start from
 // coordinates nothing has ever been drawn at.
 static int sharedOrigin = 0;
+// OPENED FROM A POSTER CARD (the search): there is no hero to continue from, but
+// there IS an object on screen, so the page grows out of it instead of fading over
+// the screen. The poster rides the rectangle and dissolves into the backdrop as it
+// widens. Opening only: closing is the full-bleed fade, because by then the card
+// may have scrolled or the results changed.
+static int cardOrigin = 0;
+static GfxRect cardRect;
 // Two states, not three: the hero (level 0) and the scrolled page (level 1). The
 // intermediate "the card becomes full screen" only made sense while there was a
 // card; in the web app the screen is born full.
@@ -160,6 +169,9 @@ static Uint32 epRetryAt;
 // there be something here, and is it worth holding the space" — and a second copy of
 // the answer in the update would be the kind that drifts from the one in the draw.
 static const char *statusWord(void);
+static int versionsCount(void);
+static char verCuts[64];   // the cuts besides Standard, for the tag: "EXTENDED"
+static float verTagA;   // the versions tag's fade in, 0..1
 static int pendingMeta(void);
 static int pendingExtras(void);
 static int holdFor(int have, int pending);
@@ -882,8 +894,10 @@ void detail_open(const HomeItem *it, int shared) {
 static void openState(const HomeItem *it, int shared) {
   mark("detail_open");
   item = *it;
-  sharedOrigin = shared;
-  is_open = 1; exiting = 0; level = 0; button = 0;
+  sharedOrigin = shared == 1;
+  cardOrigin = shared == 2 && it->rect.w > 1.0f && it->rect.h > 1.0f;
+  cardRect = it->rect;
+  is_open = 1; exiting = 0; level = 0; button = 0; 
   t = 0.0f; velT = 0.0f; pg = 0.0f; scrollY = 0.0f; velY = 0.0f; tabInfo = 0; tabWanted = -1; tabsLit = 0.0f; castDark = 0.0f; popFade = 1.0f;
   castSel = castAlso = alsoFocus = 0; castSelSeen = -1; castAsked = 0;
   alsoScroll = velAlso = 0.0f;
@@ -893,6 +907,7 @@ static void openState(const HomeItem *it, int shared) {
   // HERE rather than at the first draw — a title opened from another title would
   // otherwise inherit a wait the previous one had already served.
   skelProv = skelSup = skelStat = 0.0f;
+  verTagA = 0.0f;
   skelSince = SDL_GetTicks();
   epRetries = 0;
   epRetryAt = SDL_GetTicks();
@@ -929,6 +944,10 @@ static void openState(const HomeItem *it, int shared) {
 
 int detail_is_open(void) { return is_open; }
 int detail_shared_origin(void) { return is_open && sharedOrigin; }
+// GROWING OUT OF A CARD the page is drawn OVER the screen it leaves: the search
+// does not fade its results with detail_progress the way the home fades its rows,
+// so drawn underneath, the cards were painted across the growing rectangle.
+int detail_bg_over_screen(void) { return is_open && cardOrigin && !exiting; }
 int detail_is_exiting(void) { return is_open && exiting; }
 
 // 0..1 of how much the detail has already taken over the screen. The home reads this
@@ -1192,7 +1211,12 @@ static void backdropRect(GfxRect *r, float *opacity, float *zoom, GfxRect *cell)
   //     on a dark field instead of a card settling onto a screen that is already
   //     there. The veil is gone on the way out.
   GfxRect flight;
-  if (!sharedOrigin) {
+  if (cardOrigin && !exiting) {
+    flight.x = cardRect.x + (0.0f - cardRect.x) * s;
+    flight.y = cardRect.y + (0.0f - cardRect.y) * s;
+    flight.w = cardRect.w + (NV_SCREEN_W - cardRect.w) * s;
+    flight.h = cardRect.h + (NV_SCREEN_H - cardRect.h) * s;
+  } else if (!sharedOrigin) {
     flight = (GfxRect){ 0.0f, 0.0f, NV_SCREEN_W, NV_SCREEN_H };
   } else {
     flight.x = de.x + (0.0f - de.x) * s;
@@ -1228,9 +1252,14 @@ static void backdropRect(GfxRect *r, float *opacity, float *zoom, GfxRect *cell)
   // photograph the home has there. The two are aligned by then, so the dissolve is
   // a gradient swap and not a double image — the same argument as the opening,
   // run the other way. Clear at CUT, which is where detail_update lets go.
+  // WITHOUT AN ORIGIN that argument does not hold: what is underneath is the
+  // search or a grid, a different picture, and a 50 ms ramp over it is a cut.
+  // There it is a real crossfade, over the first ~60% of the flight.
   *opacity = exiting
     ? anim_clamp((s - NV_DETAIL_EXIT_CUT) / NV_DETAIL_EXIT_FADE, 0.0f, 1.0f)
-    : anim_clamp(smooth(s) * 3.0f, 0.0f, 1.0f);
+    : cardOrigin ? 1.0f
+    : sharedOrigin ? anim_clamp(smooth(s) * 3.0f, 0.0f, 1.0f)
+                   : anim_clamp(s / 0.6f, 0.0f, 1.0f);
 
   // THE ZOOM is the closing's movement, and only the closing's — opening, the rect
   // is doing the moving and this stays at 1.0. Its size is not chosen here: the
@@ -2188,6 +2217,8 @@ void detail_update(float dt, Uint32 now) {
     if (haveProv) skelProv = reduced ? 1.0f : anim_ramp(skelProv, 1.0f, dt, ms);
     if (haveSup)  skelSup  = reduced ? 1.0f : anim_ramp(skelSup,  1.0f, dt, ms);
     if (haveStat) skelStat = reduced ? 1.0f : anim_ramp(skelStat, 1.0f, dt, ms);
+    verTagA = reduced ? (versionsCount() ? 1.0f : 0.0f)
+                      : anim_ramp(verTagA, versionsCount() ? 1.0f : 0.0f, dt, ms);
     // A slot whose source has FINISHED without producing anything closes too, or the
     // bar would sit there for the rest of the visit on a title that simply is not on
     // streaming here — which is an honest empty, not a slow one.
@@ -2620,9 +2651,12 @@ static float drawBadgeMeta(float x, float y, const char *left, const char *dir,
 // Squared off, not rounded: `gfx_color`'s first argument is the corner radius and a
 // 2px bar with any radius at all turns back into a lozenge.
 static void drawSep(float x, float yCenter, float luma, float a) {
-  GfxRect bar = { x, yCenter - NV_DETW2_BAR_H * 0.5f,
-                  NV_DETW2_BAR_W, NV_DETW2_BAR_H };
-  gfx_color(bar, 0.0f, luma, luma, luma, a);
+  // A SLASH now (2026-12), matching the home's hero line. Centred on the old 2px
+  // bar's box, so the spacing either side is what it was; same grey.
+  int g = (int)(255.0f * luma + 0.5f);
+  TxtLine ls = txt_line(TXT_DET_META, "/", g, g, g, 255);
+  txt_draw_alpha(ls, x + NV_DETW2_BAR_W * 0.5f - (float)ls.w * 0.5f,
+                 yCenter - (float)ls.h * 0.5f, a);
 }
 
 // BETWEEN GENRES, where the separator is punctuation and not a fence: a 6px disc in
@@ -2633,14 +2667,50 @@ static void drawSep(float x, float yCenter, float luma, float a) {
 // unrelated fields. The line has one change of subject per bar and the dots sit
 // inside those groups.
 static void drawDot(float x, float yCenter, float a) {
-  GfxRect pt = { x, yCenter - NV_DETW2_DOT_D * 0.5f,
-                 NV_DETW2_DOT_D, NV_DETW2_DOT_D };
-  gfx_color(pt, 0.5f, 0.702f, 0.702f, 0.702f, a);
+  // A SLASH now, not the 6px disc (2026-12: no dot separators anywhere). Centred on
+  // the disc's old box so the spacing around it is unchanged.
+  TxtLine ls = txt_line(TXT_DET_META, "/", 179, 179, 179, 255);
+  txt_draw_alpha(ls, x + NV_DETW2_DOT_D * 0.5f - (float)ls.w * 0.5f,
+                 yCenter - (float)ls.h * 0.5f, a);
 }
 
 // The production status as the meta line prints it, or NULL when there is none to
 // print. Factored out because the SKELETON has to ask the same question the drawing
 // does — "will there be a badge here?" — and two copies of this mapping would drift.
+// HOW MANY VERSIONS this title's sources come in (Standard, Extended, …), or 0
+// when it is one, which is nearly every title. It shows beside the status as
+// "2 VERSIONS"; the sources sheet is where one is chosen.
+//
+// NOT ONLY ONCE THE SOURCES ARE IN: they take seconds. A title seen with
+// versions before keeps the count it had (sourcepref's `seen`) and shows it at
+// once while its search is out; the answer then confirms or corrects it.
+//
+// The tag NAMES the other cuts ("ALSO IN | EXTENDED") rather than counting them:
+// "2 VERSIONS" left the question of which ones.
+static int versionsCount(void) {
+  const CatItem *ci = cat_item(idx);
+  int nv = stream_versions();
+  if (nv >= 2) {
+    int k;
+    size_t at = 0;
+    verCuts[0] = 0;
+    for (k = 0; k < nv; k++) {
+      char v[24];
+      if (!stream_version_at(k, v, sizeof v, NULL) || !strcmp(v, "STANDARD")) continue;
+      if (at + strlen(v) + 3 >= sizeof verCuts) break;
+      at += (size_t)snprintf(verCuts + at, sizeof verCuts - at, "%s%s", at ? ", " : "", v);
+    }
+    if (ci && ci->imdb[0] && !addons_busy()) sourcepref_store_seen(ci->imdb, verCuts);
+    return nv;
+  }
+  if (!ci || !ci->imdb[0] || !addons_busy()) return 0;
+  { const char *seen = sourcepref_seen(ci->imdb);
+    // A number is what the tag stored when it counted; it names nothing.
+    if (!seen[0] || (seen[0] >= '0' && seen[0] <= '9')) return 0;
+    snprintf(verCuts, sizeof verCuts, "%s", seen);
+    return 2; }
+}
+
 static const char *statusWord(void) {
   const char *raw = extras_profile_status();
   if (!isSeries()) return NULL;          // a film never carries one
@@ -3217,6 +3287,15 @@ static void heroWeb(float a, float offset) {
                a * (1.0f - skelStat));
       x += NV_DETW2_SKEL_STAT; something = 1;
     }
+    // THE VERSIONS TAG, right after the status, in the same outlined box.
+    { static char shown[64];
+      if (versionsCount() && verCuts[0]) snprintf(shown, sizeof shown, "%s", verCuts);
+      if (shown[0] && verTagA > 0.001f) {
+        if (something) x += NV_DETW2_VER_GAP;
+        x += drawBadgeMeta(x, yMeta2, "ALSO IN", shown, a * verTagA);
+        something = 1;
+      } }
+
     if (!isSeries() && duration[0]) {
       if (something) { drawSep(x + NV_DETW2_SEP, yc, 0.502f, a);
                   x += NV_DETW2_SEP * 2 + NV_DETW2_BAR_W; }
@@ -3316,20 +3395,16 @@ static void labelSeasonEps(int c, char *tail, size_t n) {
   else       tail[0] = 0;
 }
 
-// The "· 8 Eps" tail from `x`, centred on `yc`, in `font` and grey `g`: the dot with
-// NV_DETWEB_SEA_DOT each side, then the count. Returns its width; `draw` 0 only
-// measures, for widthSeason.
+// The "8 Eps" tail from `x`, centred on `yc`, in `font` and grey `g`. NO SEPARATOR
+// (2026-12): the weight and the grey already divide it from the season, and a gap of
+// NV_DETWEB_SEA_DOT keeps "Season 1" and "6 Eps" from reading as "1 6". Returns its
+// width; `draw` 0 only measures, for widthSeason.
 static float seaTail(TxtStyle font, const char *tail, float x, float yc, int g,
                      float a, int draw) {
   if (!tail[0]) return 0.0f;
-  TxtLine ld = txt_line(font, "\xc2\xb7", g, g, g, 255);
   TxtLine lt = txt_line(font, tail, g, g, g, 255);
-  float xt = NV_DETWEB_SEA_DOT * 2.0f + ld.w;
-  if (draw) {
-    txt_draw_alpha(ld, x + NV_DETWEB_SEA_DOT, yc - ld.h * 0.5f, a);
-    txt_draw_alpha(lt, x + xt, yc - lt.h * 0.5f, a);
-  }
-  return xt + lt.w;
+  if (draw) txt_draw_alpha(lt, x + NV_DETWEB_SEA_DOT, yc - lt.h * 0.5f, a);
+  return NV_DETWEB_SEA_DOT + lt.w;
 }
 
 // The picker's width: padding + the label + the gap + the chevron + padding. It is the
@@ -3466,7 +3541,14 @@ static void drawSeasonMenu(GfxRect anchor, float a) {
       float x = op.x + NV_DETWEB_SEA_OPT_PADX;
       TxtLine l = txt_line(TXT_DETWEB_OPT, rot, ink, ink, ink, 255);
       txt_draw_alpha(l, x, op.y + (op.h - l.h) * 0.5f, a);
-      seaTail(TXT_DETWEB_OPT, tail, x + l.w, op.y + op.h * 0.5f, grey, a, 1); }
+      // IN THE OPEN LIST THE COUNT IS RIGHT-ALIGNED: the counts form a column, so
+      // no separator is needed and the season's number never meets the count's.
+      if (tail[0]) {
+        TxtLine lt = txt_line(TXT_DETWEB_OPT, tail, grey, grey, grey, 255);
+        float xr = op.x + op.w - NV_DETWEB_SEA_OPT_PADX - (float)lt.w;
+        if (xr < x + l.w + NV_DETWEB_SEA_DOT) xr = x + l.w + NV_DETWEB_SEA_DOT;
+        txt_draw_alpha(lt, xr, op.y + (op.h - lt.h) * 0.5f, a);
+      } }
   }
 }
 
@@ -3591,7 +3673,7 @@ static float episodeRowH(int c)  { (void)c; return NV_DETEP_ROW_H; }
 static float metaDot(float x, float y, int any, float a) {
   if (!any) return x;
   int dim = (int)(255.0f * NV_HERO_META_DOT + 0.5f);
-  TxtLine ld = txt_line(TXT_DETWEB_EP_META, "\xc2\xb7", dim, dim, dim, 255);
+  TxtLine ld = txt_line(TXT_DETWEB_EP_META, "/", dim, dim, dim, 255);
   txt_draw_alpha(ld, x + NV_DETEP_DOT_SEP, y, a);
   return x + NV_DETEP_DOT_SEP * 2.0f + ld.w;
 }
@@ -3957,7 +4039,7 @@ static void drawTrailer(float x, float y, int c, float a) {
   { char kind[40] = "YouTube";
     if (inAppTrailers()) {
       int sec = trailers_seconds(c);
-      if (sec > 0) snprintf(kind, sizeof kind, "%s \xc2\xb7 %d:%02d",
+      if (sec > 0) snprintf(kind, sizeof kind, "%s / %d:%02d",
                             trailers_kind(c), sec / 60, sec % 60);
       else snprintf(kind, sizeof kind, "%s", trailers_kind(c));
     }
@@ -5089,10 +5171,37 @@ void detail_draw_bg(Uint32 now) {
   // with the picture still there on the right — which is the vignette's own shape.
   // So the art fades to 18% under a full vignette: the left goes to #0d0d0d and the
   // right keeps a dim picture.
+  // ART THAT ARRIVES LATE FADES IN instead of popping onto the ground at full
+  // strength. The ground goes down first at the entry's alpha, so the screen
+  // underneath stays covered exactly as the flat fallback covered it a frame ago.
+  float appear = tex ? tex_appear(tex) : 1.0f;
+  if (tex && appear < 1.0f)
+    gfx_color(target, 0.0f, NV_COLOR_BACKGROUND_R, NV_COLOR_BACKGROUND_G,
+              NV_COLOR_BACKGROUND_B, aEntry * popFade);
+  // Growing out of a card, the vignette comes in with the size: at the card's
+  // size a full one would be a black stripe down a poster-shaped picture.
+  float vig = (cardOrigin && !exiting) ? anim_clamp(s / 0.7f, 0.0f, 1.0f) : 1.0f;
   drawArtDetail(target, tex, art, artPoster,
-                     (tex ? aEntry * (1.0f - 0.82f * pg) * (1.0f - castDark) : aEntry)
+                     (tex ? aEntry * appear * (1.0f - 0.82f * pg) * (1.0f - castDark) : aEntry)
                      * popFade,
-                     0.0f, zoom, cell);
+                     1.0f - vig, zoom, cell);
+  // THE POSTER RIDES THE RECTANGLE, on top, and dissolves into the backdrop once
+  // the rect is wide enough for the backdrop to read. It is the texture the search
+  // card is already holding (same path, same resting width), so it is there on the
+  // first frame even when the backdrop is not.
+  if (cardOrigin && !exiting) {
+    const CatItem *ci = cat_item(idx);
+    float pf = 1.0f - anim_clamp((s - 0.2f) / 0.4f, 0.0f, 1.0f);
+    if (pf > 0.001f && ci && ci->poster[0]) {
+      GLuint pt = tex_get_width(ci->poster, NV_SEARCH_CARD_W);
+      if (pt) {
+        gfx_tex_aspect_current = tex_aspect(ci->poster);
+        gfx_rect(target, pt, GFX_CARD, 0.0f, 0.0f, 0.0f,
+                 NV_SEARCH_POSTER_R / target.h, 0, 0, 0, smooth(pf) * popFade);
+        gfx_tex_aspect_current = 0.0f;
+      }
+    }
+  }
 }
 
 void detail_draw(Uint32 now) {

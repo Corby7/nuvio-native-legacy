@@ -16,14 +16,17 @@
 // does not have to draw one. See ime.h. So:
 //
 //   1. The results are now where the web app puts them: full width, starting
-//      under the field, one horizontal row per addon catalogue.
+//      under the field. Unlike the web app they are POOLED across addons and
+//      split by type (Movies, Series), not one row per addon catalogue — see
+//      rankCandidates. While typing, the best few show as text suggestions in a
+//      dropdown under the field.
 //   2. The field is a real text field. OK on it raises the TV's keyboard, with
 //      the owner's layout, their typing history and the remote's microphone —
 //      none of which a grid drawn here could ever offer.
 //   3. The empty state is the web app's: "Recent searches" as chips, saved
 //      across sessions, or "No Results" once something has been typed.
-//   4. A row that filled up ends with the web app's round "See All" button,
-//      which opens the catalogue behind it.
+//   4. The round "See All" button is still drawn by this file, but a pooled
+//      row has no single catalogue behind it, so no row carries one today.
 //
 // CONFIRMED ON THE C3: the keyboard comes up, the typing arrives, the search
 // runs. The measurement and its evidence are at the top of ime.h.
@@ -63,6 +66,7 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <math.h>
+#include <stdlib.h>
 
 // --- The fallback keyboard (see the top) -------------------------------------
 #define SEARCH_KEY_W     74.0f
@@ -77,7 +81,17 @@
 
 #define SEARCH_MAX_QUERY 48
 #define SEARCH_MAX_ROWS FOCUS_MAX_ROWS
-#define SEARCH_MAX_PER_FILTER  12
+#define SEARCH_MAX_PER_FILTER  20
+// Up to 16 search targets (discover.c) x 12 results each.
+#define SEARCH_MAX_CANDS     192
+#define SEARCH_SUGG_MAX        5
+// The "Top results" row: the best of the pool whatever the type.
+#define SEARCH_TOP_N           8
+// How long the field has to rest before the term goes out to the addons. Every
+// letter used to fire a round at every addon — "breaking" was seven rounds. 150
+// and not more: the rows narrow locally on every letter anyway (rankCandidates),
+// so the wait only delays titles the last answer did not already contain.
+#define SEARCH_DEBOUNCE_MS   150
 // The chips wrap, and six of them at 1776 usable will not need more than this.
 // It is a ceiling for the focus grid, not a layout decision.
 #define SEARCH_HIST_ROWS  3
@@ -87,7 +101,7 @@
 // The four places the focus can be. FIELD and KEYS are mutually exclusive — one
 // of the two exists depending on ime_usable() — and HIST and RES never both
 // carry content, because the chips ARE the empty state.
-enum { PANEL_FIELD, PANEL_KEYS, PANEL_HIST, PANEL_RES };
+enum { PANEL_FIELD, PANEL_KEYS, PANEL_HIST, PANEL_RES, PANEL_SUGG, PANEL_MORE };
 
 static Focus  focusKb;
 static Focus  focusRes;
@@ -103,6 +117,13 @@ static int   headCol;
 static char  query[SEARCH_MAX_QUERY];
 static int   nQuery = 0;
 static char queryFiltered[SEARCH_MAX_QUERY];
+// The normalized term last sent to the addons, the one waiting for the field to
+// rest, and when the last key arrived. See refilter and search_update.
+static char fetched[SEARCH_MAX_QUERY * 2];
+static char pendingTerm[SEARCH_MAX_QUERY * 2];
+static Uint32 typedAt;
+// An ENTER that found no rows yet: when they arrive, the focus goes down to them.
+static int focusOnArrival = 0;
 
 // Results grouped by CATALOGUE, as in the web app: one row per catalogue that
 // had at least one matching title. The items are indices into the global
@@ -141,6 +162,11 @@ static float animClear;
 static float animChip[NV_SEARCH_HIST_MAX];
 static float scrollY = 0.0f, scrollTarget = 0.0f;
 static float scrollX[SEARCH_MAX_ROWS];
+// The springs' velocities. The scrolls run on the HOME's second-order spring
+// (anim_spring2, NV_SPRING2_SCROLL), not the first-order one this screen had:
+// that one leaves at full speed and trails off, and next to the home's glide —
+// which eases in — the same press read as a different animation.
+static float velX[SEARCH_MAX_ROWS], velY;
 // Whether the results' scrolls follow the focus. A card the Magic Remote's
 // pointer focused leaves them where they are (goalX for the rows; the vertical
 // scroll keeps its target): scrolling it into view would slide another under a
@@ -348,14 +374,321 @@ static void toHeader(void) {
   headCol = 0;
 }
 
+// --- Pooling and ranking -----------------------------------------------------
+// Every addon's answer for the fetched term, one entry per TITLE: two addons
+// returning the same film make one candidate with sources = 2. Only the fields
+// the ranking needs are kept; the full CatItem is copied out of discover.c only
+// for the cards that make it into a row.
+typedef struct {
+  int  target, index;     // where the CatItem lives (disc_search_target_item)
+  char id[24];            // "tt0816692", "kitsu:1", or empty
+  char title[160];        // as the addon wrote it, for the suggestion line
+  char norm[160];         // normalized, for matching and for merging
+  char kind[8];           // the TARGET's type: "movie", "series", …
+  int  year;              // 0 when the addon sends none
+  int  sources;           // how many addons returned it
+  int  bestPos;           // its best place in any one addon's list
+  int  seq;               // first-seen order, the last tie-break
+  int  match;             // how well the title matches the term alone
+  int  score;
+} Cand;
+static Cand cand[SEARCH_MAX_CANDS];
+static int  nCand = 0;
+
+// The dropdown under the field: IMDb's suggestions for the term (see
+// buildSuggestions), or the best few of the pool when IMDb has none.
+static struct { char title[160]; char meta[64]; char kind[8]; char id[16]; int year; } sugg[SEARCH_SUGG_MAX];
+// IMDb's last answer, kept HERE so the dropdown can narrow it on every letter
+// while the next answer is on its way, as the rows narrow the pool.
+#define SEARCH_IMDB_MAX 12
+static struct { char title[160]; char norm[160]; char id[16]; char kind[8]; int year; } imdb[SEARCH_IMDB_MAX];
+static int  nImdb;
+static char imdbTerm[SEARCH_MAX_QUERY * 2];
+// The suggestion last picked, by type and normalized name, and where its card
+// landed in the rows (-1 = not there yet). The focus goes to THAT card: picking
+// The Bear the series must not land on a 1988 film of the same name.
+static char pickedKind[8];
+static char pickedNorm[160];
+static char pickedId[16];        // IMDb id when the suggestion came from IMDb
+static char pickedTitle[160];
+static int  pickedYear;
+static float animMore;
+static int  pickRow = -1, pickCol = 0;
+static int nSugg = 0;
+static int suggIdx = 0;
+static float animSugg[SEARCH_SUGG_MAX];
+// The term last ENTERED — by OK on the field, a chip or a suggestion. The
+// dropdown is an aid for typing, and it goes away once the typing is done.
+static char submitted[SEARCH_MAX_QUERY];
+
+// "2024  ·  2h 46min" -> 2024. The year is the first thing in every addon's
+// releaseInfo that this port has seen; anything else reads as no year.
+static int yearOf(const char *meta) {
+  int y = 0, k;
+  for (k = 0; k < 4; k++) {
+    if (meta[k] < '0' || meta[k] > '9') return 0;
+    y = y * 10 + (meta[k] - '0');
+  }
+  return (y >= 1870 && y <= 2100) ? y : 0;
+}
+
+static void kindTitle(const char *kind, char *dst, size_t size) {
+  if (!strcmp(kind, "movie"))       snprintf(dst, size, "Movies");
+  else if (!strcmp(kind, "series")) snprintf(dst, size, "Series");
+  else if (!strcmp(kind, "tv"))     snprintf(dst, size, "TV Channels");
+  else if (kind[0]) {
+    snprintf(dst, size, "%s", kind);
+    dst[0] = (char)toupper((unsigned char)dst[0]);
+  } else snprintf(dst, size, "Results");
+}
+
+static const char *kindLabel(const char *kind) {
+  if (!strcmp(kind, "movie"))  return "Movie";
+  if (!strcmp(kind, "series")) return "Series";
+  if (!strcmp(kind, "tv"))     return "Channel";
+  return "";
+}
+
+// HOW WELL A NAME MATCHES WHAT WAS TYPED, the bulk of the ranking. The whole
+// name beats the start of the name beats the start of a word inside it beats
+// anywhere inside it; among prefixes the shorter name wins, so "dune" puts Dune
+// ahead of Dune: Part Two. The floor is for the addon's own fuzzy hits — it
+// returned them, so they stay, but behind everything that actually matches.
+// A leading article is not part of what people type: "dropout" means "The
+// Dropout" as much as it means "Dropout", and scoring the article as a mismatch
+// put every "The …" title a whole tier under its bare namesakes.
+static const char *skipArticle(const char *s) {
+  if (!strncmp(s, "the ", 4)) return s + 4;
+  if (!strncmp(s, "an ", 3))  return s + 3;
+  if (!strncmp(s, "a ", 2))   return s + 2;
+  return s;
+}
+
+static int matchScore(const char *norm, const char *target, const char *targetSquashed) {
+  size_t lt = strlen(target), ln = strlen(norm);
+  int extra = (int)(ln > lt ? ln - lt : 0);
+  const char *hit;
+  const char *bareNorm = skipArticle(norm), *bareTarget = skipArticle(target);
+  if (extra > 60) extra = 60;
+  if (!strcmp(norm, target)) return 1000;
+  // The same title but for the article, just under the exact spelling.
+  if (!strcmp(bareNorm, bareTarget)) return 980;
+  if (!strncmp(norm, target, lt)) return 800 - extra;
+  if (bareTarget[0] && !strncmp(bareNorm, bareTarget, strlen(bareTarget))) {
+    size_t lb = strlen(bareTarget), lbn = strlen(bareNorm);
+    int extraBare = (int)(lbn > lb ? lbn - lb : 0);
+    if (extraBare > 60) extraBare = 60;
+    return 780 - extraBare;
+  }
+  hit = strstr(norm, target);
+  if (hit) {
+    unsigned char before = (unsigned char)hit[-1];
+    int wordStart = !((before >= 'a' && before <= 'z') || (before >= '0' && before <= '9'));
+    return (wordStart ? 600 : 400) - extra;
+  }
+  if (targetSquashed[0]) {
+    char sq[160];
+    squash(norm, sq, sizeof sq);
+    if (strstr(sq, targetSquashed)) return 300 - extra;
+  }
+  return 100;
+}
+
+static int candCompare(const void *a, const void *b) {
+  const Cand *x = a, *y = b;
+  if (x->score != y->score) return y->score - x->score;
+  return x->seq - y->seq;
+}
+
+// The same title from two addons: the same id, or — across id schemes, an
+// IMDb id against a Kitsu one — the same name, type and year.
+static int sameTitle(const Cand *c, const char *id, const char *norm,
+                     const char *kind, int year) {
+  if (strcmp(c->kind, kind)) return 0;
+  if (id[0] && c->id[0] && !strcmp(c->id, id)) return 1;
+  return !strcmp(c->norm, norm) && (!c->year || !year || c->year == year);
+}
+
+static void suggMetaLine(char *dst, size_t size, int year, const char *kind) {
+  const char *label = kindLabel(kind);
+  if (year && label[0]) snprintf(dst, size, "%d  /  %s", year, label);
+  else if (year)        snprintf(dst, size, "%d", year);
+  else                  snprintf(dst, size, "%s", label);
+}
+
+// THE DROPDOWN IS IMDb'S. Its suggestion box is made for a half-typed word —
+// "dro" already lists The Dropout — orders by fame, and answers before the
+// addons, whose search of a fragment returns loose matches. Its answer for the
+// last term sent is copied in and NARROWED to what the field says now, so the
+// list follows every letter. When IMDb has nothing (no answer, or a request
+// that failed), the best of the pooled addon results stand in — only when
+// `poolToo`: with the pool still empty, the list on screen stays.
+static void buildSuggestions(const char *target, const char *targetSquashed, int poolToo) {
+  int k, n = disc_imdb_suggest_n(fetched);
+  if (n >= 0 && strcmp(imdbTerm, fetched)) {
+    nImdb = 0;
+    for (k = 0; k < n && nImdb < SEARCH_IMDB_MAX; k++) {
+      if (!disc_imdb_suggest(fetched, k, imdb[nImdb].title, sizeof imdb[nImdb].title,
+                             imdb[nImdb].id, sizeof imdb[nImdb].id,
+                             imdb[nImdb].kind, sizeof imdb[nImdb].kind, &imdb[nImdb].year)) continue;
+      normalize(imdb[nImdb].title, imdb[nImdb].norm, sizeof imdb[nImdb].norm);
+      nImdb++;
+    }
+    snprintf(imdbTerm, sizeof imdbTerm, "%s", fetched);
+  }
+  { int fresh = !strcmp(imdbTerm, target), m = 0;
+    char meta[64];
+    for (k = 0; k < nImdb && m < SEARCH_SUGG_MAX; k++) {
+      // IMDb's own answer is shown whole — it forgives typos the match would
+      // not — and only an older answer is cut to what still matches.
+      if (!fresh && matchScore(imdb[k].norm, target, targetSquashed) <= 100) continue;
+      snprintf(sugg[m].title, sizeof sugg[m].title, "%s", imdb[k].title);
+      snprintf(sugg[m].kind, sizeof sugg[m].kind, "%s", imdb[k].kind);
+      snprintf(sugg[m].id, sizeof sugg[m].id, "%s", imdb[k].id);
+      sugg[m].year = imdb[k].year;
+      suggMetaLine(meta, sizeof meta, imdb[k].year, imdb[k].kind);
+      snprintf(sugg[m].meta, sizeof sugg[m].meta, "%s", meta);
+      m++;
+    }
+    if (m > 0 || !poolToo) {
+      if (m > 0) nSugg = m;
+    } else {
+      for (k = 0; k < nCand && m < SEARCH_SUGG_MAX; k++) {
+        snprintf(sugg[m].title, sizeof sugg[m].title, "%s", cand[k].title);
+        snprintf(sugg[m].kind, sizeof sugg[m].kind, "%s", cand[k].kind);
+        snprintf(sugg[m].id, sizeof sugg[m].id, "%s", cand[k].id);
+        sugg[m].year = cand[k].year;
+        suggMetaLine(meta, sizeof meta, cand[k].year, cand[k].kind);
+        snprintf(sugg[m].meta, sizeof sugg[m].meta, "%s", meta);
+        m++;
+      }
+      nSugg = m;
+    } }
+  if (suggIdx >= nSugg) suggIdx = nSugg > 0 ? nSugg - 1 : 0;
+}
+
+// Returns 0 when there is nothing to rank YET — the term has just gone out and
+// no addon has answered — so the caller can hold what is on screen; the
+// suggestions are left as they were in that case.
+static int rankCandidates(const char *target, const char *targetSquashed) {
+  int t, i, k, nTargets = disc_search_n_targets(), seq = 0;
+  nCand = 0;
+  for (t = 0; t < nTargets; t++) {
+    int n = disc_search_target_n(t, fetched);
+    const char *kind = disc_search_target_kind(t);
+    for (i = 0; i < n; i++) {
+      char title[160], id[24], meta[96], norm[160];
+      int year;
+      if (!disc_search_target_brief(t, i, title, sizeof title, id, sizeof id,
+                                    meta, sizeof meta)) continue;
+      normalize(title, norm, sizeof norm);
+      year = yearOf(meta);
+      for (k = 0; k < nCand; k++)
+        if (sameTitle(&cand[k], id, norm, kind, year)) break;
+      if (k < nCand) {
+        cand[k].sources++;
+        if (i < cand[k].bestPos) cand[k].bestPos = i;
+        if (!cand[k].year) cand[k].year = year;
+        continue;
+      }
+      if (nCand >= SEARCH_MAX_CANDS) continue;
+      { Cand *c = &cand[nCand++];
+        c->target = t; c->index = i;
+        snprintf(c->id, sizeof c->id, "%s", id);
+        snprintf(c->title, sizeof c->title, "%s", title);
+        snprintf(c->norm, sizeof c->norm, "%s", norm);
+        snprintf(c->kind, sizeof c->kind, "%s", kind);
+        c->year = year;
+        c->sources = 1;
+        c->bestPos = i;
+        c->seq = seq++; }
+    }
+  }
+  if (nCand == 0 && disc_searching()) { buildSuggestions(target, targetSquashed, 0); return 0; }
+  // The match comes first. POPULARITY is the second signal, and the one that
+  // decides between equal matches: IMDb's own position for the title, from its
+  // suggestion box (disc_search_popularity), on a log scale — #155 against
+  // #19337 is a clear call, #19337 against #45603 hardly one — worth up to
+  // ~300, so a well-known "The Dropout" (980 + ~230) beats an obscure exact
+  // "Dropout" (1000 + ~100), and no fame lifts a title that only CONTAINS the
+  // word (≤ 600) over one that IS the term. Agreement between addons is next: a
+  // title two sources both returned is more likely the one meant. The addon's
+  // own order breaks what is left.
+  for (k = 0; k < nCand; k++) {
+    int rank = disc_search_popularity(fetched, cand[k].id);
+    int fame = 0;
+    if (rank > 0) {
+      fame = (int)(60.0 * (6.0 - log10((double)rank)));
+      if (fame < 0) fame = 0;
+      if (fame > 300) fame = 300;
+    }
+    cand[k].match = matchScore(cand[k].norm, target, targetSquashed);
+    cand[k].score = cand[k].match + fame
+                  + 40 * (cand[k].sources - 1) - 3 * cand[k].bestPos;
+  }
+  // NARROWING WHILE THE NETWORK CATCHES UP. The pool is the answer for the last
+  // term SENT; when the field already says more ("the" sent, "the b" typed),
+  // what in it no longer matches goes at once, so the rows and the suggestions
+  // follow every letter instead of every round trip. Only real matches stay —
+  // the addon's own fuzzy hits were for the old term. The network's answer for
+  // the new term replaces all of this when it lands.
+  if (strcmp(target, fetched)) {
+    int w = 0;
+    for (k = 0; k < nCand; k++)
+      if (cand[k].match > 100)
+        cand[w++] = cand[k];
+    nCand = w;
+  }
+  qsort(cand, (size_t)nCand, sizeof cand[0], candCompare);
+
+  buildSuggestions(target, targetSquashed, 1);
+  return 1;
+}
+
+// The submit that found nothing yet: the rows have arrived, and the focus goes
+// down to them as it would have had they been there at the ENTER — unless the
+// owner has gone somewhere else in the meantime. After a picked suggestion it
+// waits for THAT title's card — the first addon to answer may only have films —
+// and lands on it, unless the search is over without it. Called on every
+// rebuild and every frame, since "the search is over" changes no count that
+// would rebuild.
+static int moreShown(void);
+static void arrivalFocus(void) {
+  if (focusOnArrival && moreShown() && !ime_is_open() &&
+      ((panel == PANEL_FIELD && headCol == 0) || panel == PANEL_KEYS)) {
+    panel = PANEL_MORE;
+    focusOnArrival = 0;
+    return;
+  }
+  if (focusOnArrival && nFilter > 0 && !ime_is_open() &&
+      ((panel == PANEL_FIELD && headCol == 0) || panel == PANEL_KEYS) &&
+      !(pickedNorm[0] && pickRow < 0 && disc_searching())) {
+    panel = PANEL_RES;
+    focusRes.row = pickRow >= 0 ? pickRow : 0;
+    focusRes.column = pickRow >= 0 ? pickCol : 0;
+    focusOnArrival = 0;
+  }
+}
+
+// The picked suggestion's card: by IMDb id when both have one, else by name, type
+// and (when both know it) a year at most one apart — IMDb and the addons do not
+// always agree on a release year.
+static int isPicked(const Cand *c) {
+  if (pickedId[0] && c->id[0]) return !strcmp(pickedId, c->id);
+  if (strcmp(c->norm, pickedNorm) || strcmp(c->kind, pickedKind)) return 0;
+  return !pickedYear || !c->year || abs(pickedYear - c->year) <= 1;
+}
+
 // --- Filter ------------------------------------------------------------------
-// One row per CATALOGUE, exactly as the web app builds `.search-results-row`.
+// Rows by TYPE over the pooled results; see rankCandidates.
 static void refilter(void) {
   char target[SEARCH_MAX_QUERY * 2], targetSquashed[SEARCH_MAX_QUERY * 2];
   int previous = -1, sameQuery = !strcmp(queryFiltered, query);
   if (sameQuery && panel == PANEL_RES && focusRes.row < nFilter &&
       focusRes.column < filter[focusRes.row].n)
     previous = filter[focusRes.row].items[focusRes.column];
+  int heldRows = nFilter;
+  static int rowsRevision = -1;
   snprintf(queryFiltered, sizeof queryFiltered, "%s", query);
   normalize(query, target, sizeof target);
   squash(target, targetSquashed, sizeof targetSquashed);
@@ -363,53 +696,86 @@ static void refilter(void) {
   // Fewer than 2 characters = the empty state, like the web app. Searching with
   // one letter returns the whole collection and does not help.
   if ((int)strlen(target) < 2) {
+    nCand = nSugg = 0;
+    pendingTerm[0] = 0;
+    if (panel == PANEL_SUGG) toHeader();
     if (panel == PANEL_RES) toHeader();
     return;
   }
 
-  // A NETWORK SEARCH. The screen only filtered what was already in memory — the
-  // first ~12 rows of each of the home's catalogues — so any title outside that
-  // simply did not exist as far as the search was concerned. It fires and
-  // returns at once; the result appears on its own when it arrives, because
-  // refiltering runs on every keypress and disc_search_n only answers for the
-  // current term.
-  disc_fetch(target);
+  // THE TERM THE RESULTS ARE READ FOR is the last one sent to the network, not
+  // the one in the field. The fetch waits SEARCH_DEBOUNCE_MS after the last key
+  // (search_update sends it), so while the owner is still typing the rows stay
+  // on the previous answer instead of emptying on every letter.
+  if (!strcmp(target, fetched)) pendingTerm[0] = 0;   // typed back to it
+  else if (strcmp(target, pendingTerm)) {
+    snprintf(pendingTerm, sizeof pendingTerm, "%s", target);
+    typedAt = SDL_GetTicks();
+  }
 
-  // ONE ROW PER CATALOGUE QUERIED, with the origin below it — just like the web
-  // app, which builds one `.search-results-row` per catalogue instead of a single
-  // list.
-  //
-  // Before, only Cinemeta was queried and everything fell into one "Search
-  // results" row. With ten targets in a single list the owner had no way to know
-  // where anything came from, and the slow addon's results seemed never to arrive
-  // (they did; they sat at the end of a row of 12 already full of Cinemeta).
-  //
-  // The items go into the global catalogue via cat_append_batch because the screen
-  // opens a title by catalogue INDEX — a result that lived only here would not be
-  // openable.
-  { int targetIdx, nTargets = disc_search_n_targets();
-    for (targetIdx = 0; targetIdx < nTargets && nFilter < SEARCH_MAX_ROWS; targetIdx++) {
-      int nRemote = disc_search_target_n(targetIdx, target), i;
+  // ONE LIST, NOT ONE ROW PER ADDON. Every catalogue that declares search is
+  // still asked, but its answers are pooled: the same title from two addons is
+  // one card, ranked by how well its name matches what was typed, and the pool
+  // is cut by TYPE — a Movies row and a Series row — and not by source. The
+  // per-addon rows answered "which addon found this?", a question nobody asks,
+  // and pushed the best match to the third card of the fourth row.
+  // THE GAP BETWEEN TWO ANSWERS. Sending a term clears the last answer, and the
+  // rows used to blank until the first addon replied — a flash of skeleton on
+  // every pause in the typing. With nothing new yet, what is on screen (already
+  // narrowed to the typed text) stays, unless the catalogue moved under it.
+  if (!rankCandidates(target, targetSquashed) && sameQuery && heldRows > 0 &&
+      rowsRevision == cat_revision()) {
+    nFilter = heldRows;
+    return;
+  }
+
+  // TOP RESULTS, THEN ONE ROW PER TYPE, EACH TITLE ONCE. The best SEARCH_TOP_N
+  // of the pool, whatever their type, go first; the Movies and Series rows below
+  // carry the rest and leave out what Top results already shows. Top results
+  // only exists when there are two types to mix AND more results than it holds:
+  // over a single type it would be the first eight cards of the only row, and
+  // when everything fits in it there is nothing under it and the label says
+  // nothing the type rows would not.
+  { int k, r, i, j;
+    char kinds[SEARCH_MAX_ROWS][8];
+    int nKinds = 0, firstRow;
+    static unsigned char used[SEARCH_MAX_CANDS];
+    pickRow = -1;
+    memset(used, 0, sizeof used);
+    for (i = 0; i < nCand && nKinds < SEARCH_MAX_ROWS; i++) {
+      for (k = 0; k < nKinds; k++) if (!strcmp(kinds[k], cand[i].kind)) break;
+      if (k == nKinds) snprintf(kinds[nKinds++], sizeof kinds[0], "%s", cand[i].kind);
+    }
+    firstRow = (nKinds >= 2 && nCand > SEARCH_TOP_N) ? -1 : 0;   // -1 = Top results
+    for (r = firstRow; r < nKinds && nFilter < SEARCH_MAX_ROWS; r++) {
       // TWO PASSES, and the separation is the fix: first gather those not yet in
-      // the catalogue, then append them ALL in a single block swap.
-      //
-      // It used to be cat_append per result, and each call copies the whole
-      // catalogue: with 300 titles, ~2.3 MB per copy, up to 40 times, on the
-      // DRAWING thread, on every key pressed. That is why the search stuttered.
-      CatItem new[SEARCH_MAX_PER_FILTER];
+      // the catalogue, then append them ALL in a single block swap. One
+      // cat_append per result copied the whole catalogue each time, on the
+      // DRAWING thread, on every key pressed — that is why the search stuttered.
+      // Static, not on the stack: SEARCH_MAX_PER_FILTER CatItems is a few
+      // hundred KB.
+      static CatItem new[SEARCH_MAX_PER_FILTER];
       int idxNew[SEARCH_MAX_PER_FILTER];
-      int found = 0, nNew = 0;
       int posNew[SEARCH_MAX_PER_FILTER];   // where each new one goes in filter[].items
-      if (nRemote <= 0) continue;
-      for (i = 0; i < nRemote && found < SEARCH_MAX_PER_FILTER; i++) {
+      int cap = r < 0 ? SEARCH_TOP_N : SEARCH_MAX_PER_FILTER;
+      int found = 0, nNew = 0;
+      for (i = 0; i < nCand && found < cap; i++) {
         CatItem it;
         int idx;
-        if (!disc_search_target_item(targetIdx, i, &it)) continue;
+        if (used[i]) continue;
+        if (r >= 0 && strcmp(cand[i].kind, kinds[r])) continue;
+        if (!disc_search_target_item(cand[i].target, cand[i].index, &it)) continue;
+        used[i] = 1;
+        if (pickRow < 0 && pickedNorm[0] && isPicked(&cand[i])) {
+          pickRow = nFilter;
+          pickCol = found;
+        }
         // Already in the catalogue? Reuse the index instead of duplicating the card.
         idx = it.imdb[0] ? cat_index_by_imdb(it.imdb) : -1;
         if (idx >= 0) {
-          filter[nFilter].items[found++] = idx;
-        } else if (nNew < SEARCH_MAX_PER_FILTER) {
+          for (j = 0; j < found; j++) if (filter[nFilter].items[j] == idx) break;
+          if (j == found) filter[nFilter].items[found++] = idx;
+        } else {
           new[nNew] = it;
           posNew[nNew] = found++;   // reserve the place; the index comes later
           nNew++;
@@ -421,78 +787,28 @@ static void refilter(void) {
           filter[nFilter].items[posNew[i]] = (i < entered) ? idxNew[i] : -1;
         // Whatever did not fit (catalogue at its ceiling) becomes -1 and is
         // COMPACTED out. Just lowering the count would leave holes in the MIDDLE
-        // of the row, and the hole's card would point at the wrong item — worse
-        // than a missing card.
+        // of the row, and the hole's card would point at the wrong item.
         if (entered < nNew) {
-          int r = 0, w = 0;
-          for (r = 0; r < found; r++)
-            if (filter[nFilter].items[r] >= 0) filter[nFilter].items[w++] = filter[nFilter].items[r];
+          int w = 0;
+          for (i = 0; i < found; i++)
+            if (filter[nFilter].items[i] >= 0) filter[nFilter].items[w++] = filter[nFilter].items[i];
           found = w;
+          if (pickRow == nFilter && pickCol >= found) pickCol = found > 0 ? found - 1 : 0;
         }
       }
-      if (found > 0) {
-        snprintf(filter[nFilter].title, sizeof filter[nFilter].title, "%s",
-                 disc_search_target_title(targetIdx));
-        snprintf(filter[nFilter].origin, sizeof filter[nFilter].origin, "%s",
-                 disc_search_target_addon(targetIdx));
-        snprintf(filter[nFilter].base, sizeof filter[nFilter].base, "%s",
-                 disc_search_target_base(targetIdx));
-        snprintf(filter[nFilter].kind, sizeof filter[nFilter].kind, "%s",
-                 disc_search_target_kind(targetIdx));
-        snprintf(filter[nFilter].catId, sizeof filter[nFilter].catId, "%s",
-                 disc_search_target_id(targetIdx));
-        snprintf(filter[nFilter].term, sizeof filter[nFilter].term, "%s", target);
-        filter[nFilter].n = found;
-        // THE BUTTON APPEARS ONLY ON A FULL ROW, and that is a guess dressed up
-        // honestly rather than a fact. The web app knows whether there is more
-        // (`result.data.hasMore`); nothing on this side does — disc_search_*
-        // caps at SEARCH_PER_TARGET and reports the cap, not the total. A row
-        // that came back at its ceiling almost certainly has more behind it; a
-        // row of three does not. Offering "See All" on the row of three would be
-        // a button that opens a screen showing the same three.
-        filter[nFilter].seeAll = (found >= SEARCH_MAX_PER_FILTER &&
-                                  filter[nFilter].base[0] && filter[nFilter].catId[0]);
-        nFilter++;
-      }
+      if (found <= 0) continue;
+      if (r < 0) snprintf(filter[nFilter].title, sizeof filter[nFilter].title, "Top results");
+      else kindTitle(kinds[r], filter[nFilter].title, sizeof filter[nFilter].title);
+      // A pooled row has no single addon and no single catalogue behind it, so
+      // no "from …" line and no See All: there is nothing that button could open
+      // that is not already the row.
+      filter[nFilter].origin[0] = 0;
+      filter[nFilter].base[0] = filter[nFilter].catId[0] = filter[nFilter].term[0] = 0;
+      snprintf(filter[nFilter].kind, sizeof filter[nFilter].kind, "%s", r < 0 ? "" : kinds[r]);
+      filter[nFilter].n = found;
+      filter[nFilter].seeAll = 0;
+      nFilter++;
     } }
-
-  int nCat = cat_n_rows();
-  for (int r = 0; r < nCat && nFilter < SEARCH_MAX_ROWS; r++) {
-    const CatRow *cf = cat_row(r);
-    if (!cf) break;
-    int found = 0;
-    for (int i = 0; i < cf->n && found < SEARCH_MAX_PER_FILTER; i++) {
-      const CatItem *ci = cat_item(cf->start + i);
-      if (!ci) continue;
-      char title[320], titleSquashed[320];
-      normalize(ci->title, title, sizeof title);
-      squash(title, titleSquashed, sizeof titleSquashed);
-      if (strstr(title, target) || (targetSquashed[0] && strstr(titleSquashed, targetSquashed)))
-        filter[nFilter].items[found++] = cf->start + i;
-    }
-    if (!found) continue;
-    snprintf(filter[nFilter].title, sizeof filter[nFilter].title, "%s", cf->title);
-    // `catalogAddonNameEnabled` decides the "from <addon>" line under the row's
-    // title. The data does NOT exist on this side: `CatRow` stores the key, the
-    // title, the type and the window into the array — the addon's name lives in
-    // addons.c and the row does not carry it. Until discover.c passes that field
-    // along, the line is not drawn; writing the TYPE ("movie") there instead would
-    // be worse than its absence, because it would read as the origin.
-    filter[nFilter].origin[0] = 0;
-    snprintf(filter[nFilter].base,  sizeof filter[nFilter].base,  "%s", cf->base);
-    snprintf(filter[nFilter].kind,  sizeof filter[nFilter].kind,  "%s", cf->kind);
-    snprintf(filter[nFilter].catId, sizeof filter[nFilter].catId, "%s", cf->catId);
-    filter[nFilter].term[0] = 0;
-    filter[nFilter].n = found;
-    // These rows are a FILTER over what the home already holds, so `found` is
-    // bounded by what is in memory and never says anything about the catalogue's
-    // real length. The button still means what it means everywhere else — "the
-    // catalogue behind this row" — and here it is the only way to reach the rest
-    // of it, so a full row gets one for the same reason as above.
-    filter[nFilter].seeAll = (found >= SEARCH_MAX_PER_FILTER &&
-                              filter[nFilter].base[0] && filter[nFilter].catId[0]);
-    nFilter++;
-  }
 
   int cols[SEARCH_MAX_ROWS];
   for (int i = 0; i < nFilter; i++) cols[i] = filter[i].n + filter[i].seeAll;
@@ -507,11 +823,15 @@ static void refilter(void) {
           found = 1; break;
         }
   }
+  rowsRevision = cat_revision();
+  // After focus_start, which would otherwise reset the card it picks.
+  arrivalFocus();
   if (nFilter == 0 && panel == PANEL_RES) toHeader();
   memset(animRes, 0, sizeof animRes);
   if (!sameQuery) {
     memset(scrollX, 0, sizeof scrollX);
-    scrollY = scrollTarget = 0.0f;
+    memset(velX, 0, sizeof velX);
+    scrollY = scrollTarget = velY = 0.0f;
   }
 }
 
@@ -590,13 +910,101 @@ static int chipAt(int row, int column) {
 // in their place.
 static int histShown(void) { return nHist > 0 && nFilter == 0 && nQuery < 2; }
 
+// The dropdown is up while the owner is TYPING: a term of two or more that has
+// not been entered yet, with the focus on the field, the fallback grid or the
+// dropdown itself. Entering the term, or going down to the rows, puts it away.
+static int suggShown(void) {
+  return nSugg > 0 && nQuery >= 2 && strcmp(query, submitted) &&
+         (panel == PANEL_FIELD || panel == PANEL_KEYS || panel == PANEL_SUGG);
+}
+
+// The term waiting for the field to rest goes out now.
+static void fetchNow(void) {
+  if (!pendingTerm[0]) return;
+  disc_fetch(pendingTerm);
+  snprintf(fetched, sizeof fetched, "%s", pendingTerm);
+  pendingTerm[0] = 0;
+}
+
+// ENTER on the field: the term joins the history and the focus moves to the
+// results, which is what runSearchFromInput does on the web with
+// `autoFocusResults: true`. When the results are not in yet — the term was only
+// just sent — the focus follows them down when they land (focusOnArrival).
+static void submit(void) {
+  ime_close();
+  historyAdd(query);
+  snprintf(submitted, sizeof submitted, "%s", query);
+  refilter();
+  if (pendingTerm[0]) { fetchNow(); refilter(); }
+  if (panel == PANEL_SUGG) toHeader();
+  // A picked suggestion waits for ITS card, or for the word that it is not
+  // there: the rows on screen at this moment are the narrowed old answer.
+  if (pickedNorm[0] && nQuery >= 2) focusOnArrival = 1;
+  else if (nFilter > 0) panel = PANEL_RES;
+  else if (nQuery >= 2) focusOnArrival = 1;
+}
+
+// --- Not in the catalogues ---------------------------------------------------
+// The search for a picked suggestion ended without its card, or a search ended
+// with nothing at all. The screen says so, above the rows, and offers to ask
+// Cinemeta too — the one catalogue outside the owner's addons the app knows,
+// and the one whose ids every stream addon understands.
+static int searchPending(void);
+static int pickActive(void) {
+  char target[SEARCH_MAX_QUERY * 2];
+  if (!pickedNorm[0]) return 0;
+  normalize(query, target, sizeof target);
+  return !strcmp(target, pickedNorm);   // typing on from the pick ends it
+}
+static int noticeShown(void) {
+  if (nQuery < 2 || searchPending() || histShown()) return 0;
+  if (pickActive()) return pickRow < 0;
+  return nFilter == 0 && disc_search_more_available();
+}
+static int moreShown(void) { return noticeShown() && disc_search_more_available(); }
+#define SEARCH_NOTICE_BTN_H 64.0f
+#define SEARCH_NOTICE_GAP   20.0f
+// Room the notice takes above the rows.
+static float noticeH(void) {
+  return noticeShown() ? NV_LEGACY_ROW_HEAD_H + SEARCH_NOTICE_GAP + SEARCH_NOTICE_BTN_H + 56.0f : 0.0f;
+}
+static void searchMore(void) {
+  disc_search_more();
+  toHeader();
+  focusOnArrival = 1;
+}
+
 static void applyHistory(int i) {
   if (i < 0 || i >= nHist) return;
+  pickedKind[0] = pickedNorm[0] = pickedId[0] = pickedTitle[0] = 0;
   snprintf(query, sizeof query, "%s", hist[i]);
   nQuery = (int)strlen(query);
-  historyAdd(query);
-  refilter();
-  if (nFilter > 0) panel = PANEL_RES; else toHeader();
+  toHeader();
+  submit();
+}
+
+// A SUGGESTION FILLS THE FIELD and runs the search; it does not open the title.
+// Names are ambiguous — The Office is two series — and the rows show the poster
+// and the year that tell them apart. Cut at a whole UTF-8 character if the name
+// is longer than the field holds.
+static void applySuggestion(int i) {
+  int n;
+  if (i < 0 || i >= nSugg) return;
+  n = (int)strlen(sugg[i].title);
+  if (n > SEARCH_MAX_QUERY - 1) {
+    n = SEARCH_MAX_QUERY - 1;
+    while (n > 0 && ((unsigned char)sugg[i].title[n] & 0xC0) == 0x80) n--;
+  }
+  memcpy(query, sugg[i].title, (size_t)n);
+  snprintf(pickedKind, sizeof pickedKind, "%s", sugg[i].kind);
+  snprintf(pickedId, sizeof pickedId, "%s", sugg[i].id);
+  snprintf(pickedTitle, sizeof pickedTitle, "%s", sugg[i].title);
+  pickedYear = sugg[i].year;
+  normalize(sugg[i].title, pickedNorm, sizeof pickedNorm);
+  query[n] = 0;
+  nQuery = n;
+  toHeader();
+  submit();
 }
 
 // --- Life cycle --------------------------------------------------------------
@@ -615,6 +1023,11 @@ int search_start(void) {
   wantsExit = 0; request = -1; requestDiscover = 0; requestMenu = 0;
   nQuery = 0; query[0] = 0;
   queryFiltered[0] = 0;
+  submitted[0] = 0;
+  pendingTerm[0] = 0;
+  focusOnArrival = 0;
+  nSugg = 0; suggIdx = 0;
+  memset(animSugg, 0, sizeof animSugg);
   scrollY = scrollTarget = 0.0f;
   hasItemFocus = 0;
   animField = 0.0f;
@@ -625,6 +1038,8 @@ int search_start(void) {
   memset(animRes, 0, sizeof animRes);
   memset(animChip, 0, sizeof animChip);
   memset(scrollX, 0, sizeof scrollX);
+  memset(velX, 0, sizeof velX);
+  velY = 0.0f;
   historyLoad();
   { int one = 1; focus_start(&focusHist, 1, &one); }
   refilter();
@@ -640,6 +1055,10 @@ void search_resume(void) {
   // fresh one comes up below, pointed at this visit's field.
   ime_close();
   historyLoad();
+  // What was left on screen was a search already made, not one being typed: the
+  // dropdown stays away until the field changes.
+  snprintf(submitted, sizeof submitted, "%s", query);
+  focusOnArrival = 0;
   // The results hold CATALOGUE INDICES, and a rebuild while the screen was away
   // moves them. Filtering the same query again keeps the focused title (refilter
   // looks for it) and points every card at the right one.
@@ -681,6 +1100,8 @@ static void goBack(void) {
   if (ime_is_open())          { ime_close(); return; }
   if (panel == PANEL_RES)     { toHeader(); return; }
   if (panel == PANEL_HIST)    { toHeader(); return; }
+  if (panel == PANEL_SUGG)    { toHeader(); return; }
+  if (panel == PANEL_MORE)    { toHeader(); return; }
   wantsExit = 1;
 }
 
@@ -692,16 +1113,6 @@ static void clearQuery(void) {
   query[0] = 0;
   headCol = 0;
   refilter();
-}
-
-// ENTER on the field: the term joins the history and the focus moves to the
-// results, which is what runSearchFromInput does on the web with
-// `autoFocusResults: true`.
-static void submit(void) {
-  ime_close();
-  historyAdd(query);
-  refilter();
-  if (nFilter > 0) panel = PANEL_RES;
 }
 
 // --- THE MAGIC REMOTE'S POINTER -------------------------------------------
@@ -729,6 +1140,23 @@ static void pointChip(int i, int unused) {
   if (ime_is_open() || i < 0 || i >= nHist) return;
   panel = PANEL_HIST; focusHist.row = chipRow[i]; focusHist.column = chipColumn[i];
 }
+// The dropdown answers the pointer even with the TV's keyboard up — it is the
+// one way to pick a suggestion without lowering the keyboard first, since the
+// keyboard owns the D-pad. The focus only moves once the keyboard is down; the
+// hover is drawn either way (pointer_over).
+static void pointMore(int unused1, int unused2) {
+  (void)unused1; (void)unused2;
+  if (ime_is_open()) return;
+  panel = PANEL_MORE;
+}
+static void clickMore(int unused1, int unused2) { (void)unused1; (void)unused2; searchMore(); }
+
+static void pointSugg(int i, int unused) {
+  (void)unused;
+  if (ime_is_open() || i < 0 || i >= nSugg) return;
+  panel = PANEL_SUGG; suggIdx = i;
+}
+static void clickSugg(int i, int unused) { (void)unused; applySuggestion(i); }
 static void pointRes(int r, int c) {
   if (ime_is_open() || r < 0 || r >= nFilter) return;
   if (focusRes.row != r) focusRes.columnRemembered[focusRes.row] = focusRes.column;
@@ -762,6 +1190,9 @@ static void pageResRight(int r, int unused) { (void)unused; pageRes(r, +1); }
 
 void search_event(const SDL_Event *e) {
   if (e->type == SDL_QUIT) { wantsExit = 1; return; }
+  // Any key or typing is the owner taking the focus back; a submit below sets
+  // it again.
+  if (e->type == SDL_KEYDOWN || e->type == SDL_TEXTINPUT) focusOnArrival = 0;
 
   // THE TV'S KEYBOARD TYPES HERE. SDL_TEXTINPUT arrives whenever text input is
   // on, whatever raised it, and it is the ONLY path by which an accented or
@@ -803,7 +1234,7 @@ void search_event(const SDL_Event *e) {
           requestDiscover = 1;
         }
         else if (!ime_is_open()) ime_open(rectField());
-        else                     submit();
+        else                     { pickedKind[0] = pickedNorm[0] = pickedId[0] = pickedTitle[0] = 0; submit(); }
         break;
       case SDLK_BACKSPACE:
         // Reachable only with the keyboard DOWN — with it up, ime_edit above has
@@ -832,7 +1263,9 @@ void search_event(const SDL_Event *e) {
         break;
       case SDLK_DOWN:
         if (ime_is_open()) break;          // the keyboard owns the D-pad
-        if (nFilter > 0)      panel = PANEL_RES;
+        if (suggShown())      { panel = PANEL_SUGG; suggIdx = 0; }
+        else if (moreShown()) panel = PANEL_MORE;
+        else if (nFilter > 0) panel = PANEL_RES;
         else if (histShown()) { panel = PANEL_HIST; focusHist.row = focusHist.column = 0; }
         break;
       default: break;
@@ -865,7 +1298,9 @@ void search_event(const SDL_Event *e) {
         // It is the only bridge out of the grid, and that is why it must not fail
         // silently: with nothing over there, the focus stays where it is.
         if (focusKb.column >= KB_COLUMNS[focusKb.row] - 1) {
-          if (nFilter > 0)      panel = PANEL_RES;
+          if (suggShown())      { panel = PANEL_SUGG; suggIdx = 0; }
+          else if (moreShown()) panel = PANEL_MORE;
+          else if (nFilter > 0) panel = PANEL_RES;
           else if (histShown()) { panel = PANEL_HIST; focusHist.row = focusHist.column = 0; }
         } else focus_move_grid(&focusKb, 1, 0);
         break;
@@ -876,6 +1311,43 @@ void search_event(const SDL_Event *e) {
       case SDLK_UP:     focus_move_grid(&focusKb, 0, -1); break;
       case SDLK_DOWN:   focus_move_grid(&focusKb, 0,  1); break;
       case SDLK_RETURN: case SDLK_KP_ENTER: applyKey(); break;
+      default: break;
+    }
+    return;
+  }
+
+  if (panel == PANEL_SUGG) {
+    switch (k) {
+      case SDLK_UP:
+        if (suggIdx == 0) toHeader(); else suggIdx--;
+        break;
+      case SDLK_DOWN:
+        // Off the bottom of the list is the rows, and the list goes away.
+        if (suggIdx < nSugg - 1) suggIdx++;
+        else if (moreShown()) panel = PANEL_MORE;
+        else if (nFilter > 0) panel = PANEL_RES;
+        break;
+      case SDLK_LEFT:
+        if (!ime_usable()) panel = PANEL_KEYS;
+        break;
+      case SDLK_RETURN: case SDLK_KP_ENTER: applySuggestion(suggIdx); break;
+      case SDLK_BACKSPACE: goBack(); break;
+      default: break;
+    }
+    return;
+  }
+
+  if (panel == PANEL_MORE) {
+    switch (k) {
+      case SDLK_UP: toHeader(); break;
+      case SDLK_DOWN:
+        if (nFilter > 0) { panel = PANEL_RES; focusRes.row = 0; }
+        break;
+      case SDLK_LEFT:
+        if (!ime_usable()) panel = PANEL_KEYS;
+        break;
+      case SDLK_RETURN: case SDLK_KP_ENTER: searchMore(); break;
+      case SDLK_BACKSPACE: goBack(); break;
       default: break;
     }
     return;
@@ -924,7 +1396,7 @@ void search_event(const SDL_Event *e) {
     case SDLK_UP:
       // Off the top of the first row is the field, exactly as the web app's
       // focus engine leaves the track upwards into the header.
-      if (focusRes.row == 0) toHeader();
+      if (focusRes.row == 0) { if (moreShown()) panel = PANEL_MORE; else toHeader(); }
       else focus_move(&focusRes, 0, -1);
       break;
     case SDLK_DOWN: focus_move(&focusRes, 0,  1); break;
@@ -956,15 +1428,60 @@ void search_update(float dt, Uint32 now) {
   // appeared — the screen went on showing the local filter from the moment the
   // last letter was pressed. Here the current term's count is watched per frame,
   // and a change rebuilds the list exactly once.
+  // The addons' search catalogues arrived (or changed) after the term went out:
+  // it went to fewer of them than there are now, so it goes out again.
+  { static int lastTargets = -1;
+    int g = disc_search_targets_generation();
+    if (g != lastTargets) {
+      if (lastTargets >= 0 && fetched[0] && !pendingTerm[0]) {
+        snprintf(pendingTerm, sizeof pendingTerm, "%s", fetched);
+        fetched[0] = 0;
+        typedAt = SDL_GetTicks() - SEARCH_DEBOUNCE_MS;
+      }
+      lastTargets = g;
+    } }
+  if (pendingTerm[0] && SDL_GetTicks() - typedAt >= SEARCH_DEBOUNCE_MS) {
+    fetchNow();
+    refilter();
+  }
   { char target[SEARCH_MAX_QUERY * 2];
     static int lastRemote = -1;
     normalize(query, target, sizeof target);
-    if ((int)strlen(target) >= 2) {
-      int n = disc_search_n(target);
+    if ((int)strlen(target) >= 2 && fetched[0]) {
+      // IMDb's answer counts as a change too: it is what the dropdown lists.
+      int n = disc_search_n(fetched) + 1000 * (disc_imdb_suggest_n(fetched) + 1);
       if (n != lastRemote) { lastRemote = n; refilter(); }
     } else {
       lastRemote = -1;
     } }
+  // THE HOME REBUILT UNDER THE SCREEN. The rows hold catalogue INDICES, and a
+  // row that discovery inserted or replaced moves them: the cards came to show
+  // whatever now sat at those slots — a film in the Series row of a search for
+  // something else entirely. Rebuilding finds every title again by its id.
+  { static int lastRevision = -1;
+    int rv = cat_revision();
+    if (rv != lastRevision) { lastRevision = rv; if (nQuery >= 2) refilter(); } }
+  arrivalFocus();
+  // The search ENDED with nothing new: no count changed, so nothing above
+  // rebuilt, and rows held through the gap (refilter) would stay up for a term
+  // that found nothing.
+  { static int wasSearching = 0;
+    int busy = disc_searching();
+    if (wasSearching && !busy) refilter();
+    wasSearching = busy; }
+  // The list can empty under the focus (the term changed and nothing matched).
+  if (panel == PANEL_SUGG && !suggShown()) toHeader();
+  if (panel == PANEL_MORE && !moreShown()) { if (nFilter > 0) panel = PANEL_RES; else toHeader(); }
+  { float want = panel == PANEL_MORE ? 1.0f : 0.0f;
+    animMore = anim_spring(animMore, want, dt, want > animMore ? NV_SPRING_FOCUS : NV_SPRING_BLUR); }
+  for (int i = 0; i < SEARCH_SUGG_MAX; i++) {
+    float target = (i < nSugg && suggShown() &&
+                    ((panel == PANEL_SUGG && suggIdx == i) ||
+                     (pointer_active() && pointer_over(pointSugg, i, 0))))
+                 ? 1.0f : 0.0f;
+    animSugg[i] = anim_spring(animSugg[i], target, dt,
+                              target > animSugg[i] ? NV_SPRING_FOCUS : NV_SPRING_BLUR);
+  }
 
   // The cross can vanish under the focus — the keyboard's own delete emptied the
   // query — and the focus must not stay on something that is not drawn.
@@ -1020,30 +1537,38 @@ void search_update(float dt, Uint32 now) {
   // area — scrolling in proportion to the index would hide the first row before
   // the user had got to it.
   float areaH = NV_SCREEN_H - NV_SEARCH_TOP - NV_SEARCH_BODY_Y;
+  if (panel == PANEL_MORE) scrollTarget = 0.0f;
   if (panel == PANEL_RES && nFilter > 0) {
-    float top = focusRes.row * NV_SEARCH_ROW_STEP;
+    // The first row keeps the notice above it in view.
+    float top = focusRes.row == 0 ? 0.0f : noticeH() + focusRes.row * NV_SEARCH_ROW_STEP;
     float base = top + NV_SEARCH_ROW_RAIL + NV_SEARCH_CARD_H;
-    if (follow) {
-      if (top - scrollTarget < 0.0f)          scrollTarget = top;
-      if (base - scrollTarget > areaH)        scrollTarget = base - areaH;
-    }
+    // The focused row's TOP goes to the top, as on the home. Scrolling only as
+    // far as the row needed to fit left the row above it half on screen, its
+    // names sliced through by the header's edge.
+    (void)base;
+    if (follow) scrollTarget = top;
 
     // Horizontal scrolling of the focused row, the same rule as the home's.
     int r = focusRes.row;
+    // The HOME's rule (home.c, the focused row's scroll): the card stops at the
+    // home's right safe margin, with room for its focus growth, rather than flush
+    // against the screen's edge.
     float x0 = contentX() + NV_SEARCH_TRACK_X;
-    float util = NV_SCREEN_W - x0;
+    float util = NV_SCREEN_W - x0 - NV_HOME_SAFE_RIGHT;
     float left = focusRes.column * NV_SEARCH_CARD_STEP;
     float dir = left + NV_SEARCH_CARD_W;
+    float slack = NV_SEARCH_CARD_W * (NV_SEARCH_CARD_FOCUS - 1.0f) * 0.5f;
     float targetX = scrollX[r];
     if (settings_row_first_slot()) targetX = left;
     else {
-      if (dir - targetX > util) targetX = dir - util;
+      if (dir + slack - targetX > util) targetX = dir + slack - util;
       if (left - targetX < 0.0f) targetX = left;
     }
     if (!follow) targetX = goalX[r];
     if (targetX < 0.0f) targetX = 0.0f;
     goalX[r] = targetX;
-    scrollX[r] = anim_spring(scrollX[r], targetX, dt, NV_SPRING_SCROLL);
+    scrollX[r] = anim_spring2_reduced(&velX[r], scrollX[r], targetX, dt,
+                                      NV_SPRING2_SCROLL, settings_animations_reduced());
   } else {
     scrollTarget = 0.0f;
   }
@@ -1063,7 +1588,8 @@ void search_update(float dt, Uint32 now) {
       follow = 0;
     } }
   if (scrollTarget < 0.0f) scrollTarget = 0.0f;
-  scrollY = anim_spring(scrollY, scrollTarget, dt, NV_SPRING_SCROLL);
+  scrollY = anim_spring2_reduced(&velY, scrollY, scrollTarget, dt,
+                                 NV_SPRING2_SCROLL, settings_animations_reduced());
 }
 
 // --- Drawing -----------------------------------------------------------------
@@ -1276,7 +1802,7 @@ static void drawKeyboard(void) {
   }
   float y = NV_SEARCH_BODY_Y + SEARCH_KB_ROWS * SEARCH_KB_STEP + 24;
   TxtLine hint = txt_line_trim(TXT_SRCH_META,
-      nFilter ? "Right: results   •   Back: menu" : "OK: type   •   Back: menu",
+      nFilter ? "Right: results   /   Back: menu" : "OK: type   /   Back: menu",
       179, 183, 190, 255, SEARCH_KB_W);
   txt_draw(hint, NV_SEARCH_X, y);
 }
@@ -1348,7 +1874,7 @@ static void drawEmpty(void) {
 static int searchPending(void) {
   char target[SEARCH_MAX_QUERY * 2];
   normalize(query, target, sizeof target);
-  return (int)strlen(target) >= 2 && disc_searching();
+  return (int)strlen(target) >= 2 && (pendingTerm[0] || disc_searching());
 }
 
 // THE LOADING STATE: rows of skeleton cards in the exact geometry of the real
@@ -1372,8 +1898,6 @@ static void drawSkeletonRows(float y0, int rows) {
     if (ry > NV_SCREEN_H) break;
     gfx_skeleton((GfxRect){ x0, ry + 4.0f, 280.0f, 26.0f }, 0.5f,
                  0.25f, 0.26f, 0.28f, 0.62f);
-    gfx_skeleton((GfxRect){ x0, ry + NV_SEARCH_ROW_SUB + 2.0f, 160.0f, 18.0f }, 0.5f,
-                 0.20f, 0.21f, 0.23f, 0.52f);
     for (c = 0; trackX + c * NV_SEARCH_CARD_STEP < NV_SCREEN_W; c++) {
       float px = trackX + c * NV_SEARCH_CARD_STEP;
       float ny = cardY + NV_SEARCH_POSTER_H + NV_SEARCH_NAME_GAP;
@@ -1453,15 +1977,46 @@ static void drawPaddles(int r, float trackX, float cardY) {
   }
 }
 
+static void drawNotice(float y) {
+  char line[256];
+  float x0 = contentX();
+  if (pickActive())
+    snprintf(line, sizeof line, "\xe2\x80\x9c%s\xe2\x80\x9d isn't in your catalogues%s",
+             pickedTitle, disc_search_more_on() ? " or on Cinemeta" : "");
+  else
+    snprintf(line, sizeof line, "No results in your catalogues");
+  { TxtLine l = txt_line_trim(TXT_ROW_TITLE, line, 255, 255, 255, 255, NV_SEARCH_RIGHT - x0);
+    txt_draw(l, x0, y); }
+  if (moreShown()) {
+    const char *label = "Search Cinemeta";
+    float f = animMore;
+    float ink = anim_blend(1.0f, 0.055f, f);
+    TxtLine light = txt_line(TXT_CALLOUT, label, 255, 255, 255, 255);
+    TxtLine dark = f > 0.01f ? txt_line(TXT_CALLOUT, label, 14, 14, 14, 255) : light;
+    float icon = 28.0f, pad = 32.0f, gap = 16.0f;
+    GfxRect b = { x0, y + NV_LEGACY_ROW_HEAD_H + SEARCH_NOTICE_GAP,
+                  pad + icon + gap + (float)light.w + pad, SEARCH_NOTICE_BTN_H };
+    float ty = textCenterY(TXT_CALLOUT, b.y, b.h);
+    // The Discover button's two states: #222 with a #333 edge, white on focus.
+    pillFilled(b, anim_blend(0.2f, 1.0f, f), anim_blend(0.133f, 1.0f, f), 1.0f);
+    gfx_icon((GfxRect){ b.x + pad, b.y + (b.h - icon) * 0.5f, icon, icon },
+             "search_glass", ink, ink, ink, 1.0f);
+    if (f < 0.99f) txt_draw_alpha(light, b.x + pad + icon + gap, ty, 1.0f - f);
+    if (f > 0.01f) txt_draw_alpha(dark, b.x + pad + icon + gap, ty, f);
+    pointer_zone_act(b.x, b.y, b.w, b.h, pointMore, clickMore, 0, 0);
+  }
+}
+
 static void drawResults(Uint32 now) {
   (void)now;
   float x0 = contentX();
   float trackX = x0 + NV_SEARCH_TRACK_X;
   hasItemFocus = 0;
+  if (noticeShown()) drawNotice(NV_SEARCH_BODY_Y - scrollY);
   if (nFilter == 0) {
     if (histShown()) drawHistory();
     else if (searchPending()) drawSkeletonRows(NV_SEARCH_BODY_Y, 2);
-    else if (nQuery >= 2) drawEmpty();
+    else if (nQuery >= 2 && !noticeShown()) drawEmpty();
     return;
   }
 
@@ -1476,7 +2031,7 @@ static void drawResults(Uint32 now) {
                (NV_SCREEN_H - NV_SEARCH_TOP) - NV_SEARCH_BODY_Y + 30.0f);
 
   for (int r = 0; r < nFilter; r++) {
-    float ry = NV_SEARCH_BODY_Y + r * NV_SEARCH_ROW_STEP - scrollY;
+    float ry = NV_SEARCH_BODY_Y + noticeH() + r * NV_SEARCH_ROW_STEP - scrollY;
     if (ry > NV_SCREEN_H + 100.0f || ry + NV_SEARCH_ROW_STEP < -100.0f) continue;
 
     // The catalogue's name in 28/600 and the origin in 20/400 just below.
@@ -1570,6 +2125,27 @@ static void drawResults(Uint32 now) {
           itemFocus.genre  = ci->genre;
           itemFocus.meta   = ci->meta;
           hasItemFocus = 1;
+          // THE DETAIL'S BACKDROP IS NOT ON THIS SCREEN: the cards are posters,
+          // so without this the first request for the 1920 art is the detail's
+          // own, and the page opened onto a flat ground with the picture popping
+          // in a download later. The disk lane only, and once per focus change
+          // (it serves the last thing pushed): the decode is all that is left.
+          // ONCE THE FOCUS RESTS it goes one step further and DECODES it, at the
+          // 1920 the detail asks for: then OK opens onto the picture itself. Only
+          // for the one resting card — a 1920 texture is ~8 MB, and paying that
+          // on every card a held arrow passes over would evict the posters.
+          { static int warmed = -1;
+            static Uint32 warmedAt = 0;
+            Uint32 nowW = SDL_GetTicks();
+            if (warmed != itemFocus.index_) {
+              warmed = itemFocus.index_;
+              warmedAt = nowW;
+              if (ci->logo[0]) tex_prefetch(ci->logo);
+              if (ci->backdrop[0]) tex_prefetch(ci->backdrop);
+            } else if (nowW - warmedAt > 350 && ci->backdrop[0] && !ime_is_open()) {
+              (void)tex_get_hero(ci->backdrop);
+              if (ci->logo[0]) (void)tex_get(ci->logo);
+            } }
         }
       }
       if (filter[r].seeAll) {
@@ -1588,8 +2164,95 @@ static void drawResults(Uint32 now) {
   }
   gfx_no_crop();
   pointer_no_clip();
-  if (searchPending())
-    drawSkeletonRows(NV_SEARCH_BODY_Y + nFilter * NV_SEARCH_ROW_STEP - scrollY, 1);
+  // Only for a fetch in flight: a term still waiting on the debounce would
+  // flash a skeleton row under the results on every letter.
+  if (disc_searching())
+    drawSkeletonRows(NV_SEARCH_BODY_Y + noticeH() + nFilter * NV_SEARCH_ROW_STEP - scrollY, 1);
+}
+
+// THE SUGGESTIONS, a dropdown under the field: the best of the pooled results
+// as lines of text — the name, then its year and type on the right. It sits in
+// the band between the field and the TV's keyboard, the one part of the results
+// the keyboard does not cover, which is why the search had looked as if it did
+// nothing until ENTER. Drawn last so it lies over the rows, and its pointer
+// zones, registered last, win over the cards underneath.
+#define SEARCH_SUGG_ROW_H 72.0f
+#define SEARCH_SUGG_PAD   10.0f
+
+// THE LIST'S TEXT, ASKED FOR BEFORE THE ROWS'. The rasteriser makes two new lines
+// a frame (TXT_PER_FRAME in text.c), and the rows used to ask first: with a fresh
+// pool every few letters the list sat blank for frames while card names took the
+// budget, on the one part of the screen the owner is reading while typing. Only
+// the inks actually drawn are asked for — the dark pair exists only on the
+// focused line — so five suggestions are ten lines and not twenty.
+static TxtLine suggName[SEARCH_SUGG_MAX], suggMeta[SEARCH_SUGG_MAX];
+static TxtLine suggNameDark[SEARCH_SUGG_MAX], suggMetaDark[SEARCH_SUGG_MAX];
+static float suggTextX(void) { return contentX() + SEARCH_SUGG_PAD + 28.0f + 28.0f + 20.0f; }
+static float suggRowRight(void) {
+  GfxRect field = rectField();
+  return field.x + field.w - SEARCH_SUGG_PAD;
+}
+static void prepareSuggestions(void) {
+  int i;
+  static const TxtLine none;
+  for (i = 0; i < SEARCH_SUGG_MAX; i++)
+    suggName[i] = suggMeta[i] = suggNameDark[i] = suggMetaDark[i] = none;
+  if (!suggShown()) return;
+  for (i = 0; i < nSugg; i++) {
+    float f = animSugg[i];
+    int light = f < 0.99f, dark = f > 0.01f;
+    float metaW, maxW;
+    if (sugg[i].meta[0]) {
+      if (light) suggMeta[i] = txt_line(TXT_SRCH_META, sugg[i].meta, 160, 160, 160, 255);
+      if (dark)  suggMetaDark[i] = txt_line(TXT_SRCH_META, sugg[i].meta, 40, 40, 40, 255);
+    }
+    metaW = (float)(suggMeta[i].w > suggMetaDark[i].w ? suggMeta[i].w : suggMetaDark[i].w);
+    maxW = suggRowRight() - 28.0f - metaW - 24.0f - suggTextX();
+    if (light) suggName[i] = txt_line_trim(TXT_CALLOUT, sugg[i].title, 255, 255, 255, 255, maxW);
+    if (dark)  suggNameDark[i] = txt_line_trim(TXT_CALLOUT, sugg[i].title, 14, 14, 14, 255, maxW);
+  }
+}
+
+static void drawSuggestions(void) {
+  GfxRect field = rectField();
+  float x0 = contentX();
+  GfxRect box;
+  int i;
+  if (!suggShown()) return;
+  box.x = x0;
+  box.y = field.y + field.h + 12.0f;
+  box.w = field.x + field.w - x0;
+  box.h = 2 * SEARCH_SUGG_PAD + nSugg * SEARCH_SUGG_ROW_H;
+  // The field's own body and edge, so the list reads as belonging to it.
+  gfx_color(box, 28.0f / box.h, 0.2f, 0.2f, 0.2f, 1.0f);
+  { GfxRect in = { box.x + 1.0f, box.y + 1.0f, box.w - 2.0f, box.h - 2.0f };
+    gfx_color(in, 27.0f / in.h, 0.11f, 0.11f, 0.115f, 1.0f); }
+  for (i = 0; i < nSugg; i++) {
+    GfxRect row = { box.x + SEARCH_SUGG_PAD, box.y + SEARCH_SUGG_PAD + i * SEARCH_SUGG_ROW_H,
+                    box.w - 2 * SEARCH_SUGG_PAD, SEARCH_SUGG_ROW_H };
+    float f = animSugg[i];
+    float ink = anim_blend(0.502f, 0.055f, f);
+    float tx = suggTextX();
+    TxtLine meta = suggMeta[i], metaDark = suggMetaDark[i];
+    TxtLine name = suggName[i], nameDark = suggNameDark[i];
+    float metaW = (float)(meta.w > metaDark.w ? meta.w : metaDark.w);
+    float metaX = row.x + row.w - 28.0f - metaW;
+    float ny = textCenterY(TXT_CALLOUT, row.y, row.h);
+    float my = textCenterY(TXT_SRCH_META, row.y, row.h);
+    // Focused, the header's cue: a white pill with the ink gone dark.
+    if (f > 0.01f) gfx_color(row, NV_SEARCH_PILL, 1.0f, 1.0f, 1.0f, 0.96f * f);
+    gfx_icon((GfxRect){ row.x + 28.0f, row.y + (row.h - 28.0f) * 0.5f, 28.0f, 28.0f },
+             "search_glass", ink, ink, ink, 1.0f);
+    if (f < 0.99f) {
+      txt_draw_alpha(name, tx, ny, 1.0f - f);
+      if (sugg[i].meta[0]) txt_draw_alpha(meta, metaX, my, 1.0f - f);
+    }
+    if (f > 0.01f) {
+      txt_draw_alpha(nameDark, tx, ny, f);
+      if (sugg[i].meta[0]) txt_draw_alpha(metaDark, metaX, my, f);
+    }
+    pointer_zone_act(row.x, row.y, row.w, row.h, pointSugg, clickSugg, i, 0);
+  }
 }
 
 void search_draw(Uint32 now) {
@@ -1606,5 +2269,7 @@ void search_draw(Uint32 now) {
   drawField(now);
   drawDiscover();
   if (!ime_usable()) drawKeyboard();
+  prepareSuggestions();
   drawResults(now);
+  drawSuggestions();
 }

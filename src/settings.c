@@ -85,7 +85,7 @@ typedef enum {
   SETTING_AUDIO_LANG, SETTING_AUDIO_ANIME, SETTING_SUBS, SETTING_SUBS_FORCED,
   SETTING_NEXT_AUTOPLAY, SETTING_NEXT_COUNTDOWN, SETTING_NEXT_MODE, SETTING_NEXT_SECONDS,
   SETTING_NEXT_PERCENT,
-  SETTING_SEEK_COLOR, SETTING_PAUSE_DELAY,
+  SETTING_SEEK_COLOR, SETTING_PAUSE_DELAY, SETTING_SRC_TABS,
   // IPTV
   SETTING_LIVE_ON, SETTING_LIVE_SOURCE, SETTING_LIVE_BUFFER, SETTING_LIVE_PREVIEW,
   // Hero
@@ -185,6 +185,7 @@ static const float SEEK_RGB[][3] = {
 };
 enum { SEEK_BRAND = 6 };
 static const char *V_ON[]      = { "On", "Off" };
+static const char *V_SRC_TABS[] = { "Addons", "Versions" };
 // The hold's ring: the logo's colours (a thicker band, the sweep in the ramp and
 // a lap of it when the menu opens), or the plain white sweep it was before.
 static const char *V_HOLD_RING[] = { "Nuvio", "White" };
@@ -254,6 +255,7 @@ static const Option OPTIONS[SETTING_N] = {
   [SETTING_NEXT_PERCENT] = NUM("Up next at",                 90, 100, 1, "%"),
   // 0 is Off: textValue draws it as a word, not as "0 s".
   [SETTING_PAUSE_DELAY] = NUM("Pause overlay after",        0, 60, 5, " s"),
+  [SETTING_SRC_TABS] = ESC("Sources tabs",               V_SRC_TABS, 2), // local: sourceTabs
   [SETTING_LIVE_ON] = ESC("Live TV",                       V_ON, 2),
   [SETTING_LIVE_SOURCE] = ACTION("IPTV source"),
   [SETTING_LIVE_BUFFER] = ESC("Pause buffer",               V_LIVE_BUFFER, 4),
@@ -384,6 +386,7 @@ static const char *KEY[] = {
   // Local to this port: NuvioTV has an on/off switch at a fixed 5 s; this is one
   // row, seconds, with 0 for off.
   [SETTING_PAUSE_DELAY] = "pauseOverlayDelaySeconds",
+  [SETTING_SRC_TABS] = "sourceTabs",
   // Local to this port: Live TV has no web counterpart.
   [SETTING_LIVE_ON] = "liveTvEnabled", [SETTING_LIVE_SOURCE] = "-livesource", [SETTING_LIVE_BUFFER] = "liveTvPauseBufferIndex", [SETTING_LIVE_PREVIEW] = "liveTvPreviewWhileBrowsing",
   [SETTING_LANDSCAPE] = "modernLandscapePostersEnabled", [SETTING_HERO_FULL] = "modernHeroFullScreenBackdropEnabled",
@@ -456,7 +459,7 @@ typedef char checked_one_key_per_option[
 // panel says about a section before it is opened. `group` starts a new group
 // header on the list of sections; NULL continues the one above.
 static const struct { const char *group, *title; int start, n; const char *blurb; } SECTIONS[] = {
-  { "Playback", "Playback",          SETTING_QUALITY,              14,
+  { "Playback", "Playback",          SETTING_QUALITY,              15,
     "Quality, Dolby formats, languages, subtitles, what happens at the end of an episode and the player's controls." },
   { "IPTV", "IPTV",                  SETTING_LIVE_ON,              4,
     "Live TV on or off, the IPTV source and its extra TV guides, and Live TV's pause buffer and preview while browsing." },
@@ -513,6 +516,7 @@ static int value[SETTING_N] = {
   [SETTING_NEXT_SECONDS] = 120,              /* up next lead: 2 min, the web's default and the old fixed value */
   [SETTING_NEXT_PERCENT] = 99,               /* up next share: 99% (the web's default) */
   [SETTING_PAUSE_DELAY] = 10,               /* pause overlay: after 10 s paused */
+  [SETTING_SRC_TABS] = 0,                   /* sources tabs: one per addon */
   // Both off: the buffer writes the channel to the TV's flash while it plays, and
   // a preview opens a connection on every rest.
   // OFF: Live TV is for whoever brings a playlist. Until it is turned on the
@@ -670,6 +674,7 @@ double settings_next_lead(double durationSeg) {
 }
 int settings_next_countdown(void)    { return value[SETTING_NEXT_COUNTDOWN]; }
 int settings_pause_overlay_ms(void)  { return value[SETTING_PAUSE_DELAY] * 1000; }
+int settings_source_tabs_versions(void) { return value[SETTING_SRC_TABS] == 1; }
 static void save(void);
 int settings_live_buffer_minutes(void) {
   static const int MIN[4] = { 0, 15, 30, 60 };
@@ -1349,6 +1354,7 @@ static const char *helpOption(int op) {
     case SETTING_NEXT_MODE: return "When the Up next card appears. The credits, when they are known, bring it up earlier.";
     case SETTING_NEXT_SECONDS: return "How long before the end of an episode the Up next card appears.";
     case SETTING_NEXT_PERCENT: return "How much of an episode has to be watched before the Up next card appears.";
+    case SETTING_SRC_TABS: return "What the tabs at the top of the sources list sort by: the addon each source came from, or its version — All, Standard, Extended and the other cuts a title has.";
     case SETTING_PAUSE_DELAY: return "How long playback sits paused, with no key pressed, before the title's details come up over a blurred picture. Off never shows them.";
     case SETTING_LIVE_ON: return "Live TV in the side bar, for an IPTV playlist of your own. Off, it is gone from the side bar and nothing of it runs.";
     case SETTING_LIVE_SOURCE: return "Your M3U playlist or Xtream Codes login, and extra TV guides for the channels it leaves without one. Opens Live TV's source screen, where a phone can fill it in too.";
@@ -2260,7 +2266,7 @@ static int highlightOf(void) {
     case SETTING_AUDIO_LANG: case SETTING_AUDIO_ANIME: case SETTING_ANIM: case SETTING_INTRO_SOUND: case SETTING_HOLD_BLUR:
     case SETTING_HOLD_RING:
     case SETTING_GLASS: case SETTING_UI_RES: case SETTING_FPS: case SETTING_FPS_CAP:
-    case SETTING_PAUSE_DELAY: case SETTING_LIVE_ON: case SETTING_LIVE_SOURCE: case SETTING_LIVE_BUFFER:
+    case SETTING_PAUSE_DELAY: case SETTING_SRC_TABS: case SETTING_LIVE_ON: case SETTING_LIVE_SOURCE: case SETTING_LIVE_BUFFER:
     case SETTING_LIVE_PREVIEW: return HL_NONE;
     default:
       if (focusOp >= SETTING_CW_ON && focusOp <= SETTING_CW_NOT_SHOWN) return HL_CW;
@@ -2375,7 +2381,7 @@ static void drawHomeScene(Pv v, int hl) {
       TxtLine logo = pvLine(v, TXT_TITLE1, "Title Logo", 92.0f, 255);
       GfxRect at = pvR(v, cx0, logoFoot, 0, 0);
       txt_draw(logo, at.x, at.y - logo.h);
-      pvWrite(v, TXT_HERO_META, "2024  \xc2\xb7  Drama  \xc2\xb7  2 Seasons", 21.0f, 179,
+      pvWrite(v, TXT_HERO_META, "2024  /  Drama  /  2 Seasons", 21.0f, 179,
               cx0, yMeta, 1.0f);
       for (l = 0; l < 4; l++)
         pvWrite(v, TXT_HERO_SIN, SIN[l], 24.0f, 255, cx0, ySin + l * 35.0f, 0.85f);
@@ -2576,7 +2582,7 @@ static void drawPlayerScene(Pv v, int hl) {
     nextR = (GfxRect){ tx, ty, tw, th };
     pvPlate(v, tx, ty, tw, th, NV_NEXT_PANEL_R, NV_NEXT_PANEL_C, NV_NEXT_PANEL_A);
     pvPlate(v, sx, sy, NV_NEXT_STILL_W, NV_NEXT_STILL_H, NV_NEXT_STILL_R, 0.28f, 1.0f);
-    pvWrite(v, TXT_NEXT_KICK, "UP NEXT \xc2\xb7 S1 E4", NV_FT_NEXT_KICK, 201, cx, sy - 4.0f, 1.0f);
+    pvWrite(v, TXT_NEXT_KICK, "UP NEXT / S1 E4", NV_FT_NEXT_KICK, 201, cx, sy - 4.0f, 1.0f);
     pvWrite(v, TXT_NEXT_TITLE, "Next Episode", NV_FT_NEXT_TITLE, 255, cx, sy + 22.0f, 1.0f);
     pillW = NV_NEXT_BTN_PADL + ib * NV_NEXT_PLAY_INK_W + NV_NEXT_BTN_GAP + NV_NEXT_BTN_PADR +
             (float)lw.w / v.k;
@@ -2725,7 +2731,7 @@ static void drawEpisodesScene(Pv v, int hl) {
   pvGlow(v, 1500.0f, 200.0f, 500.0f, 0.06f);
 
   { TxtLine ls = pvLine(v, TXT_DETWEB_SEA, "Season 1", 30.0f, 255);
-    TxtLine le = pvLine(v, TXT_DETWEB_SEA_EPS, " \xc2\xb7 8 Eps", 30.0f, 179);
+    TxtLine le = pvLine(v, TXT_DETWEB_SEA_EPS, " / 8 Eps", 30.0f, 179);
     float w = 36.0f + (ls.w + le.w) / k + 24.0f + 32.0f + 36.0f;
     GfxRect p = pvR(v, x0, 56.0f, w, 80.0f);
     gfx_color(p, 0.5f, 0.133f, 0.133f, 0.14f, 1.0f);
@@ -2892,7 +2898,7 @@ static void drawUpdatesPanel(float hx, float hw) {
     return;
   }
   y += txt_block(TXT_PANEL_TITLE, r->name, 246, 246, 248, hx, y, hw, 48, 1, 2) + 6.0f;
-  snprintf(line, sizeof line, "%s \xc2\xb7 %s", r->date,
+  snprintf(line, sizeof line, "%s / %s", r->date,
            r->cmp == 0 ? "the version on this TV" : r->cmp > 0 ? "newer than yours" : "older than yours");
   y += txt_block(TXT_CAPTION, line, 150, 152, 158, hx, y, hw, 32, 1, 1) + 12.0f;
   { const char *act = !r->url[0] ? "This release has no package for the TV."
@@ -2905,8 +2911,8 @@ static void drawUpdatesPanel(float hx, float hw) {
     y += 4.0f + txt_block(TXT_CAPTION, "This version can't update itself. To come back, install again with Developer Mode or the Homebrew Channel.",
                           236, 150, 120, hx, y, hw, 32, 1, 3);
   y += 28.0f;
-  y += drawKicker(reading ? "What changed \xc2\xb7 up and down scroll" : notesMax > 0.0f
-                  ? "What changed \xc2\xb7 right reads it all" : "What changed", hx, y, 0.0f, 1.0f) + 14.0f;
+  y += drawKicker(reading ? "What changed / up and down scroll" : notesMax > 0.0f
+                  ? "What changed / right reads it all" : "What changed", hx, y, 0.0f, 1.0f) + 14.0f;
   pointer_zone_click(hx, y, hw, NV_SCREEN_H - NV_MARGIN_Y - y, clickNotes, 0, 0);
   notesMax = drawNotes(r->notes, hx, y, hw);
   if (notesGoal > notesMax) notesGoal = notesMax;

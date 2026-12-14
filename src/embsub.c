@@ -1,5 +1,6 @@
 #include "embsub.h"
 #include "spu.h"
+#include "pgs.h"
 #include "subtitle.h"
 #include "net.h"
 #include "data.h"
@@ -30,11 +31,24 @@
 // What is asked for past the last frame's position before its size is known.
 #define GUESS_TEXT   (2L * 1024)
 #define GUESS_PIC    (24L * 1024)
+// A PGS display set with a line of 1080p picture is 5 to 20 KB, and every other
+// one is a clear of a few dozen bytes. Frames are megabytes of video apart in a
+// remux, so each is a request of its own: MEASURED on a 22 Mbit/s Blu-ray
+// remux, 64 KB per frame would have fetched about 110 MB over an episode. A
+// bigger frame costs one more request (mkv_block_find says how much).
+#define GUESS_PGS    (16L * 1024)
+// A decoded PGS picture is kept while it can still come back on screen, then
+// freed: a minute of a busy track is tens of MB of RGBA otherwise. A seek back
+// past this fetches and decodes it again.
+#define PGS_KEEP_S   30.0
+// A PGS line lasts until the next display set (normally the one that clears it);
+// with none after it, this long at most.
+#define PGS_LAST_S   8.0
 // Frames that fail in a row, from the start, before the track is given up on:
 // the index is pointing somewhere this module does not understand.
 #define FIRST_FAILS  8
 
-typedef enum { KIND_NONE, KIND_ASS, KIND_SRT, KIND_VOBSUB } Kind;
+typedef enum { KIND_NONE, KIND_ASS, KIND_SRT, KIND_VOBSUB, KIND_PGS } Kind;
 
 static Kind kindOf(const char *codec) {
   if (!codec) return KIND_NONE;
@@ -42,6 +56,7 @@ static Kind kindOf(const char *codec) {
       !strcmp(codec, "S_ASS") || !strcmp(codec, "S_SSA")) return KIND_ASS;
   if (!strcmp(codec, "S_TEXT/UTF8")) return KIND_SRT;
   if (!strcmp(codec, "S_VOBSUB")) return KIND_VOBSUB;
+  if (!strcmp(codec, "S_HDMV/PGS")) return KIND_PGS;
   return KIND_NONE;
 }
 
@@ -82,15 +97,20 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned job;
 static int running, failed, curTrack;
 static unsigned curSubGen;          // the overlay generation this module opened
-static char curUrl[1024];
+static char curUrl[NV_URL_MAX];
 
-// VobSub pictures: the packet as it came (a few KB) and its texture while on
-// screen. Decoding happens just in time, so hundreds of frames never become
-// hundreds of full bitmaps.
+// The pictures. VOBSUB keeps the packet as it came (a few KB) and decodes it
+// just in time, so hundreds of frames never become hundreds of full bitmaps.
+// PGS cannot: its display sets build on each other (pgs.h), so they are decoded
+// in file order by the worker and kept as RGBA, which the worker frees again once
+// they are PGS_KEEP_S behind. Either way the texture exists only while on screen.
 typedef struct {
   double start, end;
-  unsigned char *pkt; int len;
+  unsigned char *pkt; int len;     // VobSub
   SpuFrame f;
+  unsigned char *rgba;             // PGS: f.x/y/w/h place it on a screenW x screenH frame
+  int screenW, screenH;
+  int item;                        // PGS: the worker's index of the frame it came from
   unsigned tex;
 } Pic;
 static Pic *pics;
@@ -103,7 +123,7 @@ static int nGrave;
 
 typedef struct {
   unsigned job, subGen;
-  char url[1024];
+  char url[NV_URL_MAX];
   MkvHead head;
   int track;
 } Job;
@@ -118,6 +138,7 @@ static void dropPics(void) {
   int i;
   for (i = 0; i < nPics; i++) {
     free(pics[i].pkt);
+    free(pics[i].rgba);
     if (pics[i].tex && nGrave < (int)(sizeof grave / sizeof *grave)) grave[nGrave++] = pics[i].tex;
   }
   free(pics); pics = NULL; nPics = capPics = 0;
@@ -168,14 +189,74 @@ static long long where(const Job *j, const Item *it) {
   return j->head.segmentAt + it->c.cluster + it->c.rel;
 }
 
+// Room for one more picture; under `lock`.
+static int roomForPic(void) {
+  if (nPics == capPics) {
+    int cap = capPics ? capPics * 2 : 128;
+    Pic *g = realloc(pics, (size_t)cap * sizeof *g);
+    if (!g) return 0;
+    pics = g; capPics = cap;
+  }
+  return 1;
+}
+
+// Decodes one PGS display set, in file order, into pictures. An empty
+// composition adds nothing: the previous line's end is already the start of
+// this set.
+static void addPgs(unsigned jobNo, Pgs *d, const unsigned char *data, long n,
+                   double start, double stop, int item) {
+  PgsFrame f;
+  int i;
+  if (!pgs_decode(d, data, (int)n, &f)) return;
+  pthread_mutex_lock(&lock);
+  for (i = 0; i < f.n; i++) {
+    Pic pic;
+    if (jobNo != job || picsJob != jobNo || f.screenW <= 0 || f.screenH <= 0) break;
+    if (!roomForPic()) break;
+    memset(&pic, 0, sizeof pic);
+    pic.start = start; pic.end = stop;
+    pic.f.x = f.obj[i].x; pic.f.y = f.obj[i].y; pic.f.w = f.obj[i].w; pic.f.h = f.obj[i].h;
+    pic.f.forced = f.obj[i].forced;
+    pic.rgba = f.obj[i].rgba; f.obj[i].rgba = NULL;
+    pic.screenW = f.screenW; pic.screenH = f.screenH;
+    pic.item = item;
+    pics[nPics++] = pic;
+  }
+  pthread_mutex_unlock(&lock);
+  pgs_frame_free(&f);
+}
+
+// Frees the PGS pictures that ended PGS_KEEP_S ago and marks their frames as
+// not read, so a seek back fetches them again.
+static void prunePgs(unsigned jobNo, double pos, Item *items) {
+  int i, k = 0;
+  pthread_mutex_lock(&lock);
+  if (jobNo == job && picsJob == jobNo) {
+    for (i = 0; i < nPics; i++) {
+      Pic *p = &pics[i];
+      if (p->rgba && p->end < pos - PGS_KEEP_S) {
+        free(p->rgba);
+        if (p->tex && nGrave < (int)(sizeof grave / sizeof *grave)) grave[nGrave++] = p->tex;
+        items[p->item].done = 0;
+        continue;
+      }
+      pics[k++] = *p;
+    }
+    nPics = k;
+  }
+  pthread_mutex_unlock(&lock);
+}
+
 static void *work(void *arg) {
   Job *j = arg;
   const MkvTrack *t = trackOf(&j->head, j->track);
   Kind kind = t ? kindOf(t->codec) : KIND_NONE;
-  char final[2048] = "", *header = NULL, why[96] = "";
+  char final[NV_URL_MAX] = "", *header = NULL, why[96] = "";
   MkvCue *all = NULL;
   Item *items = NULL;
   int nAll = -1, nItems = 0, i, fails = 0, okFrames = 0, requests = 0, netFails = 0;
+  int picture = kind == KIND_VOBSUB || kind == KIND_PGS;
+  Pgs *pgs = kind == KIND_PGS ? pgs_new() : NULL;
   long bytes = 0, got = 0;
   long long total = 0;
 
@@ -196,7 +277,7 @@ static void *work(void *arg) {
   // The resolved address saves the redirect on every frame, but only if it
   // answers a Range with the file's own bytes: the Cues' ID where the index is.
   snprintf(final, sizeof final, "%s", j->url);
-  { char resolved[2048], host[96];
+  { char resolved[NV_URL_MAX], host[96];
     if (net_url_final(j->url, 15, resolved, sizeof resolved) && strcmp(resolved, j->url)) {
       long m = 0;
       char *probe = net_download_chunk(resolved, 10, j->head.cuesAt, j->head.cuesAt + 3, &m);
@@ -219,11 +300,15 @@ static void *work(void *arg) {
     free(raw);
   }
   if (stale(j->job)) goto out;
-  if (kind == KIND_VOBSUB) {
+  if (picture) {
     pthread_mutex_lock(&lock);
-    if (j->job == job) { spu_idx(header ? header : "", &idx); picsJob = j->job; }
+    if (j->job == job) {
+      if (kind == KIND_VOBSUB) spu_idx(header ? header : "", &idx);
+      picsJob = j->job;
+    }
     pthread_mutex_unlock(&lock);
   }
+  if (kind == KIND_PGS && !pgs) { snprintf(why, sizeof why, "out of memory"); goto fail; }
 
   for (i = 0; i < nAll; i++) if (all[i].track == j->track) nItems++;
   if (!nItems) { snprintf(why, sizeof why, "track %d not in the index (%d entries)", j->track, nAll); goto fail; }
@@ -253,6 +338,7 @@ static void *work(void *arg) {
     int nFrames = 0;
     SubtitleCue *parsed = NULL;
 
+    if (kind == KIND_PGS) prunePgs(j->job, pos, items);
     // The earliest frame still wanted: on screen now or due within AHEAD_S.
     for (i = 0; i < nItems; i++) {
       if (items[i].done || items[i].c.end < pos - BEHIND_S) continue;
@@ -267,7 +353,8 @@ static void *work(void *arg) {
       if (items[k].done || w < base || w - base > GROUP_SPAN) break;
       last = k;
     }
-    end = where(j, &items[last]) + MKV_BLOCK_SLACK + (kind == KIND_VOBSUB ? GUESS_PIC : GUESS_TEXT);
+    end = where(j, &items[last]) + MKV_BLOCK_SLACK +
+          (kind == KIND_PGS ? GUESS_PGS : kind == KIND_VOBSUB ? GUESS_PIC : GUESS_TEXT);
     buf = net_download_chunk(final, 20, base, end - 1, &n);
     requests++;
     if (!buf || n < 16) {
@@ -313,7 +400,12 @@ static void *work(void *arg) {
       okFrames++;
       { double start = items[k].c.start, stop = items[k].c.end;
         if (dur > 0) stop = start + (double)dur * (double)j->head.scale / 1e9;
-        if (kind != KIND_VOBSUB) {
+        if (kind == KIND_PGS) {
+          // Until the next display set, which is what clears or replaces it.
+          if (k + 1 < nItems && items[k + 1].c.start > start) stop = items[k + 1].c.start;
+          else if (dur <= 0) stop = start + PGS_LAST_S;
+          addPgs(j->job, pgs, plain, plainN, start, stop, k);
+        } else if (kind != KIND_VOBSUB) {
           fStart[nFrames] = start; fEnd[nFrames] = stop;
           frames[nFrames++] = (char *)plain; plain = NULL;
         } else {
@@ -324,13 +416,8 @@ static void *work(void *arg) {
             pic.end = pic.f.off > pic.f.on ? start + pic.f.off : stop;
             pic.pkt = plain; pic.len = (int)plainN; plain = NULL;
             pthread_mutex_lock(&lock);
-            if (j->job == job && picsJob == j->job) {
-              if (nPics == capPics) {
-                int cap = capPics ? capPics * 2 : 128;
-                Pic *g = realloc(pics, (size_t)cap * sizeof *g);
-                if (g) { pics = g; capPics = cap; }
-              }
-              if (nPics < capPics) { pics[nPics++] = pic; pic.pkt = NULL; }
+            if (j->job == job && picsJob == j->job && roomForPic()) {
+              pics[nPics++] = pic; pic.pkt = NULL;
             }
             pthread_mutex_unlock(&lock);
             free(pic.pkt);
@@ -362,6 +449,7 @@ fail:
   pthread_mutex_unlock(&lock);
 out:
   if (okFrames) emLog("track %d: stopped, %d frames in %d requests, %lld KB", j->track, okFrames, requests, total / 1024);
+  pgs_free(pgs);
   free(header); free(all); free(items); free(j);
   return NULL;
 }
@@ -389,7 +477,8 @@ void embsub_start(const char *url, const MkvHead *h, int track) {
   j->track = track;
   snprintf(j->url, sizeof j->url, "%s", url);
   { const MkvTrack *t = trackOf(h, track);
-    if (!t || kindOf(t->codec) != KIND_VOBSUB) j->subGen = subtitle_embedded_begin();
+    Kind k = t ? kindOf(t->codec) : KIND_NONE;
+    if (k != KIND_VOBSUB && k != KIND_PGS) j->subGen = subtitle_embedded_begin();
     pthread_mutex_lock(&lock); curSubGen = j->subGen; pthread_mutex_unlock(&lock);
     emLog("start track %d (%s)", track, t ? t->codec : "?"); }
   if (pthread_create(&th, NULL, work, j) == 0) pthread_detach(th);
@@ -427,9 +516,9 @@ static unsigned upload(Pic *p) {
   unsigned char *rgba;
   GLuint tex = 0;
   if (p->f.w <= 0 || p->f.h <= 0 || p->f.w > 4096 || p->f.h > 4096) return 0;
-  rgba = malloc((size_t)p->f.w * p->f.h * 4);
+  rgba = p->rgba ? p->rgba : malloc((size_t)p->f.w * p->f.h * 4);
   if (!rgba) return 0;
-  if (spu_render(p->pkt, p->len, &p->f, &idx, rgba)) {
+  if (p->rgba || spu_render(p->pkt, p->len, &p->f, &idx, rgba)) {
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -439,7 +528,7 @@ static unsigned upload(Pic *p) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, p->f.w, p->f.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     gfx_tex_forget(0);
   }
-  free(rgba);
+  if (rgba != p->rgba) free(rgba);
   return tex;
 }
 
@@ -459,12 +548,13 @@ int embsub_pictures(double t, EmbsubPicture *out, int max) {
       continue;
     }
     if (!p->tex && uploads++ < 1) p->tex = upload(p);
-    if (p->tex && k < max && idx.w > 0 && idx.h > 0) {
-      out[k].tex = p->tex;
-      out[k].x = (float)p->f.x / idx.w; out[k].y = (float)p->f.y / idx.h;
-      out[k].w = (float)p->f.w / idx.w; out[k].h = (float)p->f.h / idx.h;
-      k++;
-    }
+    { int sw = p->rgba ? p->screenW : idx.w, sh = p->rgba ? p->screenH : idx.h;
+      if (p->tex && k < max && sw > 0 && sh > 0) {
+        out[k].tex = p->tex;
+        out[k].x = (float)p->f.x / sw; out[k].y = (float)p->f.y / sh;
+        out[k].w = (float)p->f.w / sw; out[k].h = (float)p->f.h / sh;
+        k++;
+      } }
   }
   pthread_mutex_unlock(&lock);
   return k;

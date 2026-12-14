@@ -12,9 +12,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <ctype.h>
 #include "addons.h"
 #include "mark.h"
 #include "debrid.h"
+#include "mkv.h"
 
 static Stream *list;
 static int n = 0;
@@ -24,6 +26,9 @@ int stream_current(void) { return current; }
 int stream_sheet_reload(void) { int r = reload; reload = 0; return r; }
 
 static int is_open = 0, focus = 0, choice = -1;
+// Whether the viewer has moved the sheet's cursor since it opened. Until then
+// a better source that arrives takes the top row, and the cursor stays there.
+static int cursorMoved;
 static float anim = 0.0f, scroll = 0.0f;
 
 // EACH ROW'S ENTRANCE, parallel to `list` and moved with it — see NV_SRC_IN_MS
@@ -84,6 +89,139 @@ static int preferred = -1;
 
 void stream_prefer(int i) { preferred = i >= 0 && i < n ? i : -1; }
 
+// --- THE DURATION PROBE --------------------------------------------------------
+//
+// Each file's own length, read off its Matroska header (mkv_head: one ranged
+// read of the start of the file) while the sheet is up. It is what lets a row
+// say "+17 min, longer cut", and what turns a size into a bitrate on a series,
+// where the title screen has no runtime to give.
+//
+// ONE READ AT A TIME, ONLY ROWS ON SCREEN, AT MOST SRC_PROBE_MAX A LIST. Every
+// read is a request to the addon's or the debrid's server, and a sheet of forty
+// sources is not a reason to make forty of them. Torrents are never read (that
+// would start the download), and neither are MP4s (their length is usually at
+// the END of the file) or rows whose server wants headers of its own.
+#define SRC_PROBE_MAX 16
+static int probeBusy, probeLanded, probesStarted;
+static void *probeRun(void *arg) {
+  char *url = arg;
+  MkvHead *h = malloc(sizeof *h);
+  int dur = 0, i;
+  if (h) {
+    mkv_head(url, h);
+    // Under a minute is a notice clip or a broken header, not the film.
+    if (h->duration > 60.0) dur = (int)(h->duration + 0.5);
+  }
+  free(h);
+  // BY URL, not by index: rows may have been inserted above it meanwhile, or the
+  // whole list replaced, in which case nothing matches and the answer is dropped.
+  pthread_mutex_lock(&seeLock);
+  for (i = 0; i < n; i++)
+    if (list[i].probe == 1 && !strcmp(list[i].url, url)) { list[i].durS = dur; list[i].probe = 2; }
+  pthread_mutex_unlock(&seeLock);
+  printf("[source] length %d s\n", dur);
+  free(url);
+  __atomic_store_n(&probeLanded, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&probeBusy, 0, __ATOMIC_RELEASE);
+  return NULL;
+}
+static int probeable(const Stream *s) {
+  return !s->p2p && !s->headers[0] && s->url[0] &&
+         (!strncmp(s->url, "http://", 7) || !strncmp(s->url, "https://", 8)) &&
+         !strcmp(containerOf(s), "MKV");
+}
+// Starts the next read, if one is due: the first row from `from` on (the
+// screen's first row, in list order) that has not been tried.
+static void probeNext(const int *rows, int count) {
+  int k;
+  if (__atomic_load_n(&probeBusy, __ATOMIC_ACQUIRE) || probesStarted >= SRC_PROBE_MAX) return;
+  for (k = 0; k < count; k++) {
+    Stream *s = &list[rows[k]];
+    char *url;
+    pthread_t t;
+    if (s->probe) continue;
+    if (!probeable(s)) { s->probe = 2; continue; }
+    url = strdup(s->url);
+    if (!url) return;
+    s->probe = 1;
+    probeBusy = 1;
+    probesStarted++;
+    if (pthread_create(&t, NULL, probeRun, url)) { free(url); s->probe = 2; probeBusy = 0; return; }
+    pthread_detach(t);
+    return;
+  }
+}
+
+// --- BEST FIRST ----------------------------------------------------------------
+//
+// THE LIST IS KEPT IN ORDER OF QUALITY, best at the top: resolution first (4K
+// over 1080p over 720p), then the quality word, then the bitrate, then the size;
+// a row that states no resolution goes under every one that does, and an
+// UNRATED row last of all. Rows that tie keep the order they arrived in.
+//
+// It was addon order, so the top of the sheet was the FIRST addon's best, and a
+// 4K remux from the second addon sat under its 1080p rows.
+//
+// Rows that arrive while the sheet is up go to their place too, so a late 4K
+// can land at the top. Two things make that safe: the cursor stays on the
+// SOURCE it was on (every index into the list moves with its row), and while
+// the viewer has not moved it yet it stays on the top row instead — so OK on
+// a sheet that has only just opened always plays the best found so far.
+static int above(const Stream *a, const Stream *b) {
+  int ua = a->tier < 0, ub = b->tier < 0;
+  if (ua != ub) return ub;
+  if (a->height != b->height) {
+    if (!a->height || !b->height) return a->height != 0;
+    return a->height > b->height;
+  }
+  if (a->tier != b->tier) return a->tier > b->tier;
+  if (a->mbps != b->mbps) return a->mbps > b->mbps;
+  return a->sizeMB > b->sizeMB;
+}
+// Where `s` goes in the list: under every row it is not strictly better than.
+static int slotFor(const Stream *s) {
+  int p = 0;
+  while (p < n && !above(s, &list[p])) p++;
+  return p;
+}
+// Re-orders the whole list (stable), carrying every index held into it. Only
+// called where nothing is mid-flight on the screen: a new list, and the sheet
+// opening — by then the runtime is known and the words have settled.
+static void sortAll(void) {
+  int i, j, moved = 0, *at;
+  Stream *sorted;
+  if (n < 2) return;
+  for (i = 1; i < n; i++) if (above(&list[i], &list[i - 1])) { moved = 1; break; }
+  if (!moved) return;
+  at = malloc(sizeof(int) * (size_t)n);
+  sorted = malloc(sizeof(Stream) * (size_t)n);
+  if (!at || !sorted) { free(at); free(sorted); return; }
+  // at[k] = the old index of the row that ends up k-th (insertion sort, stable).
+  for (i = 0; i < n; i++) {
+    for (j = i; j > 0 && above(&list[i], &list[at[j - 1]]); j--) at[j] = at[j - 1];
+    at[j] = i;
+  }
+  for (i = 0; i < n; i++) sorted[i] = list[at[i]];
+  pthread_mutex_lock(&seeLock);
+  memcpy(list, sorted, sizeof(Stream) * (size_t)n);
+  listGen++;
+  pthread_mutex_unlock(&seeLock);
+  // Every index held into the list follows its row.
+  { int cur = -1, pref = -1, ch = -1;
+    for (i = 0; i < n; i++) {
+      if (at[i] == current) cur = i;
+      if (at[i] == preferred) pref = i;
+      if (at[i] == choice) ch = i;
+    }
+    current = cur; preferred = pref; choice = ch; }
+  if (fx) {
+    RowFx *f = malloc(sizeof(RowFx) * (size_t)n);
+    if (f) { for (i = 0; i < n; i++) f[i] = fx[at[i]]; memcpy(fx, f, sizeof(RowFx) * (size_t)n); free(f); }
+  }
+  free(sorted);
+  free(at);
+}
+
 void stream_set_list(const Stream *l, int count) {
   int i, k = 0, debrid = debrid_active();
   receivedIn = SDL_GetTicks();
@@ -92,7 +230,7 @@ void stream_set_list(const Stream *l, int count) {
   // A torrent with no url stays only when there is a debrid to resolve it;
   // otherwise it is a row that can never play.
   for (i = 0; i < count && new; i++)
-    if (l[i].url[0] || debrid) new[k++] = l[i];
+    if (l[i].url[0] || debrid) { new[k] = l[i]; new[k].order = k; k++; }
   if (new && count - k) printf("[source] %d torrents dropped: no debrid key\n", count - k);
   // Under the verification lock: a check in flight copies its row under it and
   // writes a resolved url back under it, only while the list is still this one.
@@ -111,7 +249,9 @@ void stream_set_list(const Stream *l, int count) {
   // measured against a 3-hour film reads as four times the quality it is.
   // Whoever opens the sheet supplies the runtime again (stream_sheet_runtime).
   runtimeS = 0;
+  probesStarted = 0;
   rank();
+  sortAll();
 }
 
 int stream_n(void) {
@@ -136,6 +276,16 @@ const Stream *stream_item(int i) {
 // Vision off sink below every other, but stay on the list as the last resort,
 // so a title whose only source is 4K still plays. Atmos off just stops
 // rewarding it.
+// THE VERSION ASKED FOR, set from the title's remembered choice before every
+// walk (app.c). wantOn is 0 for no preference, which is every title but the few
+// with two cuts.
+static int wantOn;
+static char want[20];
+void stream_want_edition(const char *word) {
+  wantOn = word && word[0];
+  snprintf(want, sizeof want, "%s",
+           wantOn && strcmp(word, "STANDARD") ? word : "");
+}
 static long points(const Stream *s) {
   long p = 0;
   int cap = settings_quality_max_height();
@@ -164,6 +314,11 @@ static long points(const Stream *s) {
   if (s->height >= 2160)                                   p +=  20000;
   if (dv && s->mp4 && s->dolbyVision)                      p +=  10000;
   if (settings_dolby_atmos() && s->dolbyAtmos)             p +=   2000;
+  // THE CHOSEN CUT OUTRANKS EVERY QUALITY REWARD, and stays under the quality
+  // cap's penalty: whoever asked for the Superfan episodes wants them in 1080p
+  // before the broadcast cut in 4K, but a cap they set still holds while any
+  // source under it exists.
+  if (wantOn && !strcmp(s->edition, want))                 p += 800000;
   p += s->height;
   return p;
 }
@@ -362,7 +517,8 @@ static int candidates(int attempts, int *used) {
       for (j = 0; j < nu; j++) if (used[j] == i) { watched = 1; break; }
       if (watched) continue;
       { long p = points(&list[i]);
-        if (best < 0 || p > largerP) { best = i; largerP = p; } }
+        if (best < 0 || p > largerP ||
+            (p == largerP && list[i].order < list[best].order)) { best = i; largerP = p; } }
     }
     if (best < 0) break;
     used[nu++] = best;
@@ -435,9 +591,9 @@ int stream_automatic(void) {
   long larger = points(&list[0]);
   for (int i = 1; i < n; i++) {
     long p = points(&list[i]);
-    // `>` and not `>=`: on a tie the FIRST in the list wins, which is the order
-    // the addon returned — and it usually knows something the score cannot see.
-    if (p > larger) { larger = p; best = i; }
+    // On a tie the first IN ADDON ORDER wins (`order`; the sheet's order is by
+    // quality): the addon usually knows something the score cannot see.
+    if (p > larger || (p == larger && list[i].order < list[best].order)) { larger = p; best = i; }
   }
   return best;
 }
@@ -446,7 +602,32 @@ int stream_automatic(void) {
 static int group, filter;
 static char providers[13][96];
 static int nProviders;
-
+// THE VERSIONS the list holds, the standard one first (as "STANDARD") and the
+// cuts in the order the list first shows them. The hero's version pill offers
+// exactly these (detail.c); the sheet only names a row's cut on its second line.
+#define SRC_VER_MAX 10
+static const char *versionOf(const Stream *s) {
+  return s->edition[0] ? s->edition : "STANDARD";
+}
+int stream_version_at(int k, char *out, int size, int *count) {
+  char seen[SRC_VER_MAX][20];
+  int i, j, m = 0, std = 0;
+  for (i = 0; i < n; i++) if (!list[i].edition[0]) { std = 1; break; }
+  if (std) snprintf(seen[m++], sizeof seen[0], "STANDARD");
+  for (i = 0; i < n && m < SRC_VER_MAX; i++) {
+    if (!list[i].edition[0]) continue;
+    for (j = 0; j < m; j++) if (!strcmp(seen[j], list[i].edition)) break;
+    if (j == m) snprintf(seen[m++], sizeof seen[0], "%s", list[i].edition);
+  }
+  if (k < 0 || k >= m) return m;
+  if (out && size > 0) snprintf(out, (size_t)size, "%s", seen[k]);
+  if (count) {
+    *count = 0;
+    for (i = 0; i < n; i++) if (!strcmp(versionOf(&list[i]), seen[k])) (*count)++;
+  }
+  return m;
+}
+int stream_versions(void) { return stream_version_at(-1, NULL, 0, NULL); }
 static void rank(void) {
   int i;
   for (i = 0; i < n; i++) stream_rank(&list[i], runtimeS);
@@ -461,93 +642,189 @@ void stream_sheet_runtime(int seconds) {
   rank();
 }
 
+// THE TABS SORT BY ADDON OR BY VERSION (Settings > Playback > Sources tabs).
+// By version they read All, Standard, then each cut the list holds ("Extended",
+// "Director's Cut"), and `tabCut` keeps each tab's word as stream_version_at
+// gives it. Choosing one is also choosing the title's version: the router reads
+// it with stream_sheet_chose_version and remembers it, so the automatic pick and
+// the next episode follow it.
+static int byVersion;          // settings_source_tabs_versions, at the last update
+static char tabCut[13][24];
+static int nAddons;            // addons in the list, whichever the tabs sort by
+static int verPicked;
+static char verChosen[24];
+static void cutLabel(const char *v, char *out, size_t cap) {
+  size_t i = 0;
+  int up = 1;
+  for (; v[i] && i + 1 < cap; i++) {
+    unsigned char c = (unsigned char)v[i];
+    out[i] = (char)(up ? toupper(c) : tolower(c));
+    up = c == ' ' || c == '-';
+  }
+  out[i] = 0;
+}
 static void updateProviders(void) {
+  int i, j;
+  char was[24];
+  // The tab under the cursor is kept by NAME as the tabs change under it: a cut
+  // arriving with a late addon inserts a tab, and the index would then point at
+  // another version.
+  snprintf(was, sizeof was, "%s", byVersion && filter > 0 && filter < nProviders ? tabCut[filter] : "");
+  nAddons = 0;
+  { char seen[13][96];
+    for (i=0;i<n;i++) {
+      for(j=0;j<nAddons;j++) if(!strcmp(seen[j],list[i].provider)) break;
+      if(j==nAddons && nAddons<13) snprintf(seen[nAddons++],96,"%s",list[i].provider);
+    } }
   nProviders = 1;
   snprintf(providers[0],sizeof providers[0],"All");
-  for (int i=0;i<n;i++) {
-    int j;
-    for(j=1;j<nProviders;j++) if(!strcmp(providers[j],list[i].provider)) break;
-    if(j==nProviders && nProviders<13)
-      snprintf(providers[nProviders++],96,"%s",list[i].provider);
+  tabCut[0][0] = 0;
+  if (byVersion != settings_source_tabs_versions()) { byVersion = !byVersion; filter = 0; was[0] = 0; }
+  if (byVersion) {
+    int nv = stream_version_at(-1, NULL, 0, NULL);
+    for (i = 0; i < nv && nProviders < 13; i++) {
+      char v[24];
+      if (!stream_version_at(i, v, sizeof v, NULL)) continue;
+      snprintf(tabCut[nProviders], sizeof tabCut[0], "%s", v);
+      cutLabel(v, providers[nProviders], sizeof providers[0]);
+      nProviders++;
+    }
+    if (was[0]) {
+      filter = 0;
+      for (i = 1; i < nProviders; i++) if (!strcmp(tabCut[i], was)) filter = i;
+    }
+  } else {
+    for (i=0;i<n;i++) {
+      for(j=1;j<nProviders;j++) if(!strcmp(providers[j],list[i].provider)) break;
+      if(j==nProviders && nProviders<13)
+        snprintf(providers[nProviders++],96,"%s",list[i].provider);
+    }
   }
   if(filter>=nProviders) filter=0;
 }
+static int shows(int i) {
+  if (!filter) return 1;
+  if (byVersion)
+    return !strcmp(list[i].edition, strcmp(tabCut[filter], "STANDARD") ? tabCut[filter] : "");
+  return !strcmp(list[i].provider, providers[filter]);
+}
+// A version tab landed on: the title's version from now on ("" for All).
+static void choseTab(void) {
+  if (!byVersion) return;
+  snprintf(verChosen, sizeof verChosen, "%s", filter > 0 ? tabCut[filter] : "");
+  verPicked = 1;
+}
+int stream_sheet_chose_version(char *out, int size) {
+  if (!verPicked) return 0;
+  verPicked = 0;
+  if (out && size > 0) snprintf(out, (size_t)size, "%s", verChosen);
+  return 1;
+}
 static int filtered(int line) {
   for(int i=0,j=0;i<n;i++)
-    if(!filter || !strcmp(list[i].provider,providers[filter]))
+    if(shows(i))
       if(j++==line) return i;
   return -1;
 }
 static int nFiltered(void) {
   int k=0;
-  for(int i=0;i<n;i++) if(!filter || !strcmp(list[i].provider,providers[filter])) k++;
+  for(int i=0;i<n;i++) if(shows(i)) k++;
   return k;
 }
-// One addon's rows, into the list at `at`. See streams.h for why the list grows
-// instead of being replaced.
-int stream_insert(int at, const Stream *l, int count) {
-  int i, k = 0, debrid = debrid_active(), line = -1;
+// One addon's rows, each into ITS PLACE by quality (see "BEST FIRST" above).
+// `addon`, the addon's own index among the addons, does not decide where they
+// land; it only sets `order`, the tie-break of the automatic pick. See streams.h
+// for why the list grows instead of being replaced.
+int stream_insert(int addon, const Stream *l, int count) {
+  int i, k = 0, debrid = debrid_active(), line = -1, order = 0;
   Stream *grown;
   if (!l || count <= 0) return 0;
-  if (at < 0 || at > n) at = n;
   for (i = 0; i < count; i++) if (l[i].url[0] || debrid) k++;
   if (count - k) printf("[source] %d torrents dropped: no debrid key\n", count - k);
   if (!k) return 0;
   // The row the sheet's cursor is on, as a LIST index: the cursor counts lines
   // of the filtered view, and rows landing above it would otherwise slide a
   // different source under it while the viewer is reading.
-  if (is_open) line = filtered(focus);
+  if (is_open && group == 1) line = filtered(focus);
+  // The entrances move with their rows. A table that was already lost stays
+  // lost rather than being grown over rows it never described.
+  if (fx || !n) {
+    RowFx *g = realloc(fx, sizeof(RowFx) * (size_t)(n + k));
+    if (!g) { free(fx); fx = NULL; } else fx = g;
+  }
   pthread_mutex_lock(&seeLock);
   grown = realloc(list, sizeof(Stream) * (size_t)(n + k));
   if (!grown) { pthread_mutex_unlock(&seeLock); return 0; }
   list = grown;
-  memmove(list + at + k, list + at, sizeof(Stream) * (size_t)(n - at));
-  for (i = 0, k = 0; i < count; i++)
-    if (l[i].url[0] || debrid) list[at + k++] = l[i];
-  n += k;
-  listGen++;
-  pthread_mutex_unlock(&seeLock);
-  // The entrances move with their rows. A table that was already lost stays
-  // lost rather than being grown over rows it never described.
-  if (fx || n == k) {
-    RowFx *g = realloc(fx, sizeof(RowFx) * (size_t)n);
-    if (!g) { free(fx); fx = NULL; }
-    else {
-      int shown = 0, displaced = at < n - k;
-      fx = g;
-      memmove(fx + at + k, fx + at, sizeof(RowFx) * (size_t)(n - k - at));
-      for (i = at; i < at + k; i++)
-        if (!filter || !strcmp(list[i].provider, providers[filter])) shown++;
+  for (i = 0; i < count; i++) {
+    Stream s;
+    int p;
+    if (!(l[i].url[0] || debrid)) continue;
+    s = l[i];
+    s.order = addon * 4096 + i;
+    stream_rank(&s, runtimeS);
+    p = slotFor(&s);
+    memmove(list + p + 1, list + p, sizeof(Stream) * (size_t)(n - p));
+    list[p] = s;
+    n++;
+    // Every index held into the list moves with the rows it pointed at.
+    if (current >= p) current++;
+    if (preferred >= p) preferred++;
+    if (choice >= p) choice++;
+    if (line >= p) line++;
+    if (fx) {
+      int j;
+      memmove(fx + p + 1, fx + p, sizeof(RowFx) * (size_t)(n - 1 - p));
       // Rows pushed down start where they were drawn and slide to their slot;
-      // the newcomers wait for the gap to open before they fade into it.
-      if (is_open)
-        for (i = at + k; i < n; i++) fx[i].dy -= (float)shown * NV_SRC_ROW;
-      for (i = at; i < at + k; i++)
-        fxArrive(i, i - at, displaced ? NV_SRC_IN_GAP : 0.0f);
+      // the newcomer waits for the gap to open before it fades into it.
+      if (is_open && shows(p))
+        for (j = p + 1; j < n; j++) fx[j].dy -= NV_SRC_ROW;
+      fxArrive(p, order++, p < n - 1 ? NV_SRC_IN_GAP : 0.0f);
     }
   }
-  // Every index held into the list moves with the rows it pointed at.
-  if (current >= at) current += k;
-  if (preferred >= at) preferred += k;
-  if (choice >= at) choice += k;
-  for (i = at; i < at + k; i++) stream_rank(&list[i], runtimeS);
-  if (line >= 0) {
+  listGen++;
+  pthread_mutex_unlock(&seeLock);
+  if (is_open) {
     int j, v = 0;
-    if (line >= at) line += k;
     updateProviders();
-    for (j = 0; j < line; j++)
-      if (!filter || !strcmp(list[j].provider, providers[filter])) v++;
-    focus = v;
+    // NOT MOVED YET: the cursor stays on the top row, so whatever is best now
+    // is what OK plays. Once the viewer has moved, it stays with their source.
+    if (line >= 0 && cursorMoved) {
+      for (j = 0; j < line; j++)
+        if (shows(j)) v++;
+      focus = v;
+    } else if (group == 1) focus = 0;
   }
   return k;
 }
 
 void stream_sheet_open(void) {
+  // The runtime has just come in, so the words are final: put them in order
+  // before anything is on screen.
+  sortAll();
   follow=1;
   is_open=1; choice=-1; focus=0; group=1; filter=0; reload=0;
   updateProviders();
-  if(current>=0) focus=current;
+  // BY VERSION, THE SHEET OPENS ON THE TITLE'S VERSION: the tab of the cut that
+  // is wanted, when the list has it, else All.
+  if (byVersion && wantOn) {
+    int i;
+    for (i = 1; i < nProviders; i++) if (!strcmp(tabCut[i], want)) filter = i;
+  }
+  // The cursor counts LINES of the filtered view; `current` is a list index.
+  if(current>=0) {
+    int i,v=0;
+    for(i=0;i<current && i<n;i++) if(shows(i)) v++;
+    if(current<n && shows(current)) focus=v;
+  }
+  // Opened on the source that is playing: that is a choice already made, so
+  // arrivals leave the cursor on it.
+  cursorMoved=focus>0;
   scroll=0;
+}
+int stream_will_play(void) {
+  if (preferred >= 0 && preferred < n) return preferred;
+  return stream_automatic();
 }
 int stream_sheet_is_open(void) { return is_open; }
 // Cut to 0 below 1%, as episodes_shown and tracks_shown are. The spring only
@@ -565,12 +842,13 @@ static void pointHead(int i,int unused) {
 static void clickTab(int i,int unused) {
   (void)unused;
   if(!is_open || i<0 || i>=nProviders) return;
-  group=0; filter=i; focus=0; scroll=0; goalScroll=0;
+  group=0; focus=0; scroll=0; goalScroll=0;
+  if(filter!=i) { filter=i; choseTab(); }
 }
 static void pointRow(int row,int unused) {
   (void)unused;
   if(!is_open || row<0 || row>=nFiltered()) return;
-  group=1; focus=row; follow=0;
+  group=1; focus=row; follow=0; cursorMoved=1;
 }
 static void pointOff(int a,int b) { (void)a; (void)b; is_open=0; }
 static void pointPanel(int a,int b) { (void)a; (void)b; }
@@ -578,17 +856,19 @@ static void pointPanel(int a,int b) { (void)a; (void)b; }
 void stream_sheet_event(const SDL_Event *e) {
   if(!is_open || e->type!=SDL_KEYDOWN) return;
   SDL_Keycode k=e->key.keysym.sym;
-  if(k==SDLK_UP || k==SDLK_DOWN || k==SDLK_LEFT || k==SDLK_RIGHT) follow=1;
+  if(k==SDLK_UP || k==SDLK_DOWN || k==SDLK_LEFT || k==SDLK_RIGHT) {follow=1; cursorMoved=1;}
   if(k==SDLK_ESCAPE || k==SDLK_AC_BACK || k==SDLK_BACKSPACE || k==SDLK_DELETE) {is_open=0;return;}
   if(k==SDLK_r) {reload=1;return;}
   int nf=nFiltered();
   if(k==SDLK_UP) {if(group==1 && focus>0) focus--; else if(group>-1) group--;}
   if(k==SDLK_DOWN) {if(group<1) group++; else if(focus<nf-1) focus++;}
   if(group==0 && (k==SDLK_LEFT || k==SDLK_RIGHT)) {
+    int was=filter;
     filter+=k==SDLK_RIGHT?1:-1;
     if(filter<0) filter=0;
     if(filter>=nProviders) filter=nProviders-1;
     focus=0;scroll=0;
+    if(filter!=was) choseTab();
   }
   if(group==-1 && (k==SDLK_LEFT || k==SDLK_RIGHT)) focus=k==SDLK_LEFT?0:1;
   if(k==SDLK_RETURN || k==SDLK_KP_ENTER) {
@@ -637,6 +917,17 @@ void stream_sheet_update(float dt, Uint32 now) {
       }
     } }
   skelA=anim_spring(skelA,is_open && addons_busy()?1.0f:0.0f,dt,NV_SPRING_SCREEN);
+  // A length that came back changes that row's bitrate, and so its word.
+  if(__atomic_exchange_n(&probeLanded,0,__ATOMIC_ACQ_REL)) rank();
+  // The rows on screen, top to bottom, are the ones worth reading.
+  if(is_open && anim>0.9f) {
+    int rows[16], k=0, row=(int)(scroll/NV_SRC_ROW);
+    for(;row<nf && k<16 && row*NV_SRC_ROW<scroll+area+NV_SRC_ROW;row++) {
+      int i=filtered(row);
+      if(i>=0) rows[k++]=i;
+    }
+    probeNext(rows,k);
+  }
 }
 int stream_sheet_chose(int *out) {
   if(choice<0) return 0;
@@ -657,42 +948,6 @@ int stream_sheet_chose(int *out) {
 static float capCentre(TxtStyle st, float top, float h) {
   float inset = txt_cap_inset(st), cap = txt_baseline(st) - inset;
   return top + (h - cap) * 0.5f - inset;
-}
-
-// ONE CHIP, and it is one of two things and never a third: FILLED — a white
-// ground with dark ink, which 4K and only 4K gets — or OUTLINED, a ring with
-// nothing inside it.
-//
-// The ring is GFX_RING_INSET and not a smaller rectangle painted in the
-// background colour: the row behind it is transparent when unfocused and a pale
-// wash when focused, so a painted "middle" would read as a light smudge on one
-// row and match on the other. Inset rather than GFX_RING because that one
-// strokes ACROSS the quad's edge, which would make a chip 2px wider than the
-// width this returns and walk the whole row along.
-static float chip(const char *label, float x, float y, int filled,
-                  float cr, float cg, float cb, int ir, int ig, int ib, float a) {
-  float lw = txt_tracking(TXT_SRC_CHIP, label, ir, ig, ib, -1, 0, 0, NV_SRC_CHIP_TRACK);
-  float w = lw + 2 * NV_SRC_CHIP_PADX;
-  GfxRect r = { x, y, w, NV_SRC_CHIP_H };
-  float rad = NV_SRC_CHIP_R / NV_SRC_CHIP_H;
-  if (filled) gfx_color(r, rad, cr, cg, cb, a);
-  else gfx_rect(r, 0, GFX_RING_INSET, 0, NV_SRC_CHIP_RING / NV_SRC_CHIP_H, 0,
-                rad, cr, cg, cb, a);
-  txt_tracking(TXT_SRC_CHIP, label, ir, ig, ib, x + NV_SRC_CHIP_PADX,
-               capCentre(TXT_SRC_CHIP, y, NV_SRC_CHIP_H), a, NV_SRC_CHIP_TRACK);
-  return w + NV_SRC_CHIP_GAP;
-}
-
-// THE QUALITY BAR. Four segments, filled up to the tier — ordinal by
-// construction, the way a signal-strength meter reads. It replaces both the row
-// of stars the aggregators send and the "Tier" word the sheet used to print:
-// neither of those says which end is good.
-static void segments(float x, float y, int tier, float a) {
-  int i;
-  for (i = 0; i < NV_SRC_SEG_N; i++)
-    gfx_color((GfxRect){ x + i * (NV_SRC_SEG_W + NV_SRC_SEG_GAP), y,
-                         NV_SRC_SEG_W, NV_SRC_SEG_H },
-              0.5f, 1, 1, 1, (i <= tier ? 0.82f : 0.16f) * a);
 }
 
 // EVERY WORD IN A ROW GOES DOWN TWICE: a black copy NV_SRC_SHADOW lower, then
@@ -749,178 +1004,245 @@ static const int TIER_INK[4][3] = {
 // "INSTANT" IS NOT GREEN. It was BEST's green, and next to the tier word it
 // made two colour signals per row where the design has one. It is a neutral one
 // step BRIGHTER than the rest of its line instead: the lead fact, not a badge.
-// One item of the second line, with the dot that separates it from the one
-// before. Returns the new cursor.
-static float metaItemIn(TxtStyle st, const char *text, float x, float y, int first,
-                        int r, int g, int b, int dim, float a) {
-  if (!text || !text[0]) return x;
-  if (!first) {
-    TxtLine d = txt_line(TXT_SRC_META, "\xC2\xB7", 255, 255, 255, dim);
-    ink(d, x, y, a);
-    x += (float)d.w + 10.0f;
-  }
-  { TxtLine l = txt_line(st, text, r, g, b, 255);
-    ink(l, x, y, a);
-    return x + (float)l.w + 10.0f; }
-}
-static float metaItem(const char *text, float x, float y, int first,
-                      int r, int g, int b, int dim, float a) {
-  return metaItemIn(TXT_SRC_META, text, x, y, first, r, g, b, dim, a);
-}
-
 // THE FOCUSED ROW'S TYPE IS WHITE, not the grey the others use. The band alone
 // was carrying the state, and at 0.12 over a veil that no longer hides the
 // picture it could not carry it far enough — from the sofa the row you were on
 // looked like the rows you were not. Brightening the ink costs nothing and is
 // the half of the pair that survives at distance.
 // The widest the source's name gets on the row's second line.
-#define SRC_WHO_MAX_W 320.0f
-static void drawRow(const Stream *s, float left, float w, float top, int playing,
+#define SRC_WHO_MAX_W 220.0f
+
+// THE FILE'S LENGTH AGAINST THE REST (T2 on the options canvas). Nothing is said
+// when a file runs as long as the others; one that runs longer or shorter says by
+// how much, because that is the only time its length changes the choice — it is
+// a different cut. The yardstick is the MEDIAN of the lengths read so far (three
+// or more), else the title's runtime, which is TMDB's round number and so gets a
+// wider tolerance. Worked out once a frame in stream_sheet_draw.
+static int refS, refTol;
+static void lengthYardstick(void) {
+  int d[64], k = 0, i, j;
+  for (i = 0; i < n && k < 64; i++) if (list[i].durS > 0) d[k++] = list[i].durS;
+  refS = 0; refTol = 0;
+  if (k >= 3) {
+    for (i = 1; i < k; i++) { int v = d[i]; for (j = i; j > 0 && d[j - 1] > v; j--) d[j] = d[j - 1]; d[j] = v; }
+    refS = d[k / 2]; refTol = 4 * 60;
+  } else if (runtimeS > 0) { refS = runtimeS; refTol = 8 * 60; }
+}
+// "+17 min, longer cut" into `out`, or "" when the file is the usual length.
+static void lengthNote(const Stream *s, char *out, size_t cap) {
+  int diff;
+  out[0] = 0;
+  if (!refS || s->durS <= 0) return;
+  diff = s->durS - refS;
+  if (diff >= refTol) snprintf(out, cap, "+%d min, longer cut", (diff + 30) / 60);
+  else if (-diff >= refTol) snprintf(out, cap, "\xE2\x88\x92%d min, shorter cut", (-diff + 30) / 60);
+}
+
+// ONE BADGE of the chip row: REMUX, WEB-DL, the "UNKNOWN" of a row that names
+// nothing. Outlined, as the chips were; a step smaller, since the resolution
+// cell now carries the row's first fact. Returns the x after it and its gap.
+static float badge(const char *label, float x, float y, int ir, int ig, int ib,
+                   float ring, float a) {
+  float lw = txt_tracking(TXT_SRC_BADGE, label, ir, ig, ib, -1, 0, 0, NV_SRC_BADGE_TRACK);
+  float w = lw + 2 * NV_SRC_BADGE_PADX;
+  GfxRect r = { x, y, w, NV_SRC_BADGE_H };
+  gfx_rect(r, 0, GFX_RING_INSET, 0, NV_SRC_CHIP_RING / NV_SRC_BADGE_H, 0,
+           NV_SRC_BADGE_R / NV_SRC_BADGE_H, 1, 1, 1, ring * a);
+  txt_tracking(TXT_SRC_BADGE, label, ir, ig, ib, x + NV_SRC_BADGE_PADX,
+               capCentre(TXT_SRC_BADGE, y, NV_SRC_BADGE_H), a, NV_SRC_BADGE_TRACK);
+  return x + w + 10.0f;
+}
+
+// THE RESOLUTION CELL's words: the resolution, and the range under it, centred
+// in the cell both ways. On focus the cell is white and the ink dark. A range
+// too wide for the cell ("DOLBY VISION") breaks at its space onto two lines.
+static void resCell(const Stream *s, float cx, float cy, float ch, int sel, float a) {
+  const char *res = s->res[0] ? s->res : "?";
+  TxtStyle rs = strlen(res) > 3 ? TXT_SRC_RES_S : TXT_SRC_RES;
+  const char *range = !strcmp(s->range, "DV") ? "DOLBY VISION" : s->range[0] ? s->range :
+                      s->res[0] ? "SDR" : "";
+  int ri = sel ? 11 : 234, gi = sel ? 13 : 235, bi = sel ? 16 : 239;
+  int sr = sel ? 80 : 143, sg = sel ? 83 : 146, sb = sel ? 90 : 154;
+  float resCap = txt_baseline(rs) - txt_cap_inset(rs);
+  float rgCap = txt_baseline(TXT_SRC_RANGE) - txt_cap_inset(TXT_SRC_RANGE);
+  char l1[24] = "", l2[24] = "";
+  int lines = 0;
+  float total, y;
+  if (!s->res[0]) { ri = sel ? 120 : 106; gi = sel ? 123 : 109; bi = sel ? 130 : 116; }
+  if (range[0]) {
+    float w = txt_tracking(TXT_SRC_RANGE, range, sr, sg, sb, -1, 0, 0, NV_SRC_RANGE_TRACK);
+    const char *sp = strchr(range, ' ');
+    snprintf(l1, sizeof l1, "%s", range);
+    lines = 1;
+    if (w > NV_SRC_PANEL_W - 16.0f && sp) {
+      snprintf(l1, sizeof l1, "%.*s", (int)(sp - range), range);
+      snprintf(l2, sizeof l2, "%s", sp + 1);
+      lines = 2;
+    }
+  }
+  total = resCap + (lines ? 9.0f + lines * rgCap + (lines - 1) * 5.0f : 0.0f);
+  y = cy + (ch - total) * 0.5f;
+  { TxtLine l = txt_line(rs, res, ri, gi, bi, 255);
+    txt_draw_alpha(l, cx + (NV_SRC_PANEL_W - (float)l.w) * 0.5f, y - txt_cap_inset(rs), a); }
+  y += resCap + 9.0f;
+  { const char *ln[2] = { l1, l2 };
+    int k;
+    for (k = 0; k < lines; k++) {
+      float w = txt_tracking(TXT_SRC_RANGE, ln[k], sr, sg, sb, -1, 0, 0, NV_SRC_RANGE_TRACK);
+      txt_tracking(TXT_SRC_RANGE, ln[k], sr, sg, sb, cx + (NV_SRC_PANEL_W - w) * 0.5f,
+                   y - txt_cap_inset(TXT_SRC_RANGE), a, NV_SRC_RANGE_TRACK);
+      y += rgCap + 5.0f;
+    } }
+}
+
+// THE ROW, right of the resolution cell (W3 on the options canvas, 2026-12).
+// `left` is where the content starts, `right` where the size column ends, `top`
+// the row's 112px box. Line one: the badges, then audio and codec held apart by
+// air alone. Line two: how it plays, then the facts with a slash between, the
+// way the detail and home meta lines separate theirs. Right: the size over the
+// quality word.
+#define SRC_META_MAX 7
+static void drawRow(const Stream *s, float left, float right, float top, int playing,
                     int sel, Uint32 now, float a) {
-  // Only the LEAD fact is bright on the focused row ("Instant", "Playing"); the
-  // rest of the line and the audio/codec run stay grey and the dots darker still,
-  // as the design sets them. All-white read as one undifferentiated sentence.
   const int metaR = sel ? 176 : 146, metaG = sel ? 178 : 149, metaB = sel ? 184 : 156;
-  const int sep = sel ? 104 : 80;   // the separating dots follow the type
+  const int sep = sel ? 112 : 86;
   const int readyR = sel ? 244 : 178;
   float x = left, y = top + NV_SRC_CHIP_Y;
-  char buf[64];
+  char buf[64], mb[24], seeds[24], note[40], cut[24];
   const char *container = containerOf(s);
-  int first = 1;
+  const char *word = s->tier < 0 ? "UNRATED" : TIER_WORD[s->tier & 3];
+  float wordW = txt_tracking(TXT_SRC_TIER, word, 255, 255, 255, -1, 0, 0, NV_SRC_TIER_TRACK);
 
-  // --- the chips, left to right: resolution, dynamic range, source.
-  if (s->res[0]) {
-    int uhd = !strcmp(s->res, "4K");
-    x += uhd ? chip(s->res, x, y, 1, 0.97f, 0.97f, 0.98f, 18, 18, 20, a)
-             : chip(s->res, x, y, 0, 1, 1, 1, 222, 224, 228, a);
-  }
-  // Dolby Vision used to carry a gold outline as the row's one tint. It is white
-  // like every other chip now: the row already spends colour on the tier word and
-  // on the Instant mark, and a third accent left nothing quiet enough for any of
-  // them to read as a signal. The chip still says DV; it no longer shouts it.
-  if (s->range[0]) x += chip(s->range, x, y, 0, 1, 1, 1, 220, 222, 228, a);
-  if (s->source[0]) x += chip(s->source, x, y, 0, 1, 1, 1, 226, 228, 232, a);
-
-  // --- audio and codec: BARE TEXT, never a chip. They are what you read after
-  // the question the chips answered, and giving them a shape of their own is
-  // what made the old row a wall of six logotypes at five sizes.
-  // They are separated EXACTLY as the line below is — metaItem's dot and its 10px
-  // either side — and not by "  ·  " in one string: two spaces are narrower than
-  // those gaps, and the two lines then kept two different rhythms.
+  // --- line one. The badges sit on the old chip line's centre.
+  { float by = y + (NV_SRC_CHIP_H - NV_SRC_BADGE_H) * 0.5f;
+    int bi = sel ? 236 : 226;
+    if (s->source[0]) x = badge(s->source, x, by, bi, bi + 2, bi + 6, 0.75f, a);
+    else if (!s->res[0]) x = badge("UNKNOWN", x, by, 125, 128, 135, 0.35f, a);
+    x += 4.0f; }
   { const char *part[2] = { s->audio, s->codec };
     const int tr = sel ? 184 : 152, tg = sel ? 186 : 155, tb = sel ? 192 : 162;
-    int i, lead = 1;
-    // `x` already carries one NV_SRC_CHIP_GAP past the last chip, which is the
-    // same gap the chips keep between themselves. Nothing is added to it.
+    float ty = capCentre(TXT_SRC_TEXT, y, NV_SRC_CHIP_H);
+    int i;
     for (i = 0; i < 2; i++) {
+      float tw;
       if (!part[i][0]) continue;
-      if (!lead) {
-        TxtLine d = txt_line(TXT_SRC_TEXT, "\xC2\xB7", 255, 255, 255, sep);
-        ink(d, x, capCentre(TXT_SRC_TEXT, y, NV_SRC_CHIP_H), a);
-        x += (float)d.w + 10.0f;
-      }
-      { float ty = capCentre(TXT_SRC_TEXT, y, NV_SRC_CHIP_H);
-        float tw = txt_tracking(TXT_SRC_TEXT, part[i], tr, tg, tb, -1, 0, 0,
-                                NV_SRC_TEXT_TRACK);
-        // Tracked text cannot be trimmed, so a run that would reach the size
-        // column is left out whole rather than cut mid-word.
-        if (x + tw > left + w - NV_SRC_SIZE_COL) break;
-        txt_tracking(TXT_SRC_TEXT, part[i], 0, 0, 0, x, ty + NV_SRC_SHADOW,
-                     a * NV_SRC_SHADOW_A, NV_SRC_TEXT_TRACK);
-        txt_tracking(TXT_SRC_TEXT, part[i], tr, tg, tb, x, ty, a, NV_SRC_TEXT_TRACK);
-        x += tw + 10.0f; }
-      lead = 0;
+      tw = txt_tracking(TXT_SRC_TEXT, part[i], tr, tg, tb, -1, 0, 0, NV_SRC_TEXT_TRACK);
+      // Tracked text cannot be trimmed: a run that would reach the size is left out.
+      if (x + tw > right - NV_SRC_SIZE_COL) break;
+      txt_tracking(TXT_SRC_TEXT, part[i], 0, 0, 0, x, ty + NV_SRC_SHADOW,
+                   a * NV_SRC_SHADOW_A, NV_SRC_TEXT_TRACK);
+      txt_tracking(TXT_SRC_TEXT, part[i], tr, tg, tb, x, ty, a, NV_SRC_TEXT_TRACK);
+      x += tw + NV_SRC_TECH_GAP;
     } }
 
-  // --- the second line: how it plays, where it came from, and how fat it is.
+  // --- line two: the lead, how it plays.
   x = left; y = top + NV_SRC_META_Y;
-  // PLAYING REPLACES THE AVAILABILITY MARK, it does not sit beside it. Whether
-  // this source is instant stopped mattering the moment it became the one on
-  // screen, and the row has no room to say both.
   if (playing) {
     equaliser(x, y + txt_baseline(TXT_SRC_META), now, a);
     x += SRC_EQ_TOTAL + 9.0f;
-    x = metaItemIn(TXT_SRC_STATE, "Playing", x, y, 1, 244, 245, 248, sep, a);
-    first = 0;
+    { TxtLine l = txt_line(TXT_SRC_STATE, "Playing", 244, 245, 248, 255);
+      ink(l, x, y, a); x += (float)l.w; }
   } else if (s->cached) {
-    // The bolt is a PNG, not a character: Inter has no U+26A1 and SDL_ttf draws
-    // .notdef without complaining, which is the hollow box this sheet used to
-    // show wherever an addon's own emoji reached the screen.
+    // The bolt is a PNG, not a character: Inter has no U+26A1.
     gfx_icon((GfxRect){ x, y + 1.0f, NV_SRC_BOLT, NV_SRC_BOLT }, "instant",
              readyR / 255.0f, readyR / 255.0f, readyR / 255.0f, a);
     x += NV_SRC_BOLT + 7.0f;
-    x = metaItem("Instant", x, y, 1, readyR, readyR, readyR + 4, sep, a);
-    first = 0;
+    { TxtLine l = txt_line(TXT_SRC_META, "Instant", readyR, readyR, readyR + 4, 255);
+      ink(l, x, y, a); x += (float)l.w; }
   } else if (s->p2p) {
-    // P2P is the exception, so it gets a mark; "not cached" is not a state worth
-    // a word of its own on every other row.
     TxtLine l = txt_line(TXT_SRC_TIER, "P2P", sel ? 218 : 156,
                          sel ? 220 : 158, sel ? 226 : 164, 255);
     float pw = (float)l.w + 20.0f, ph = 26.0f;
-    if (!first) x += 10.0f;
     gfx_color((GfxRect){ x, y + 1.0f, pw, ph }, 7.0f / ph, 1, 1, 1, 0.10f * a);
     txt_draw_alpha(l, x + 10.0f, capCentre(TXT_SRC_TIER, y + 1.0f, ph), a);
-    x += pw + 10.0f;
-    first = 1;   // the chip carries its own separation
-  }
-  // WHERE IT CAME FROM, trimmed: an addon's own name can be any length, and
-  // untrimmed it ran under the size and the quality bar on the right.
-  // THE ADDON'S NAME ONLY WHEN IT TELLS ROWS APART: with one addon in the list,
-  // or one addon's tab picked, it was the same word on every row ("AIOStreams"),
-  // so then a row with no service of its own says nothing there.
-  { int several = !filter && nProviders > 2;
-    const char *who = s->service[0] ? s->service : several ? s->provider : "";
-    if (who[0]) {
-      TxtLine l;
-      if (!first) {
-        TxtLine d = txt_line(TXT_SRC_META, "\xC2\xB7", 255, 255, 255, sep);
-        ink(d, x, y, a);
-        x += (float)d.w + 10.0f;
-      }
-      l = txt_line_trim(TXT_SRC_META, who, metaR, metaG, metaB, 255, SRC_WHO_MAX_W);
-      ink(l, x, y, a);
-      x += (float)l.w + 10.0f;
-      first = 0;
-    } }
-  x = metaItem(container, x, y, 0, metaR, metaG, metaB, sep, a);
-  // THE SEED COUNT ONLY ON A TORRENT. On an instant row it is a number the
-  // aggregator scraped from somewhere and it changes nothing about whether the
-  // file plays; printing it on every row is what taught the eye to skip it.
-  if (s->p2p && s->seeders > 0) {
-    snprintf(buf, sizeof buf, "\xE2\x86\x91 %d", s->seeders);
-    x = metaItem(buf, x, y, 0, metaR, metaG, metaB, sep, a);
-  }
-  if (s->mbps > 0.05f) {
-    snprintf(buf, sizeof buf, "%.1f Mbps", (double)s->mbps);
-    x = metaItem(buf, x, y, 0, metaR, metaG, metaB, sep, a);
+    x += pw;
   }
 
-  // --- the right column: size over the quality bar, both flush right.
+  // --- the facts after it. Collected first, so that when the line is full the
+  // LEAST of them go and the ones the row is chosen by stay: the cut and the
+  // length note first, the container and the bitrate last.
+  { struct { const char *t; int bright, keep; } item[SRC_META_MAX];
+    int k = 0, i, shown[SRC_META_MAX];
+    int several = (byVersion || !filter) && nAddons > 1;
+    const char *who = s->service[0] ? s->service : several ? s->provider : "";
+    TxtLine slash = txt_line(TXT_SRC_META, "/", sep, sep, sep + 4, 255);
+    float limit = right - wordW - 20.0f, need;
+    // THE CUT, as a word: "Extended", "Director's cut".
+    // Not under a version's own tab, where every row would repeat it.
+    cut[0] = 0;
+    if (s->edition[0] && !(byVersion && filter > 0)) {
+      size_t c;
+      int up = 1;
+      for (c = 0; s->edition[c] && c + 1 < sizeof cut; c++) {
+        unsigned char ch = (unsigned char)s->edition[c];
+        cut[c] = (char)(up ? ch : tolower(ch));
+        up = ch == ' ';
+      }
+      cut[c] = 0;
+    }
+    lengthNote(s, note, sizeof note);
+    seeds[0] = mb[0] = 0;
+    if (s->p2p && s->seeders > 0) snprintf(seeds, sizeof seeds, "%d seeds", s->seeders);
+    if (s->mbps > 0.05f)
+      snprintf(mb, sizeof mb, s->mbps >= 10.0f ? "%.0f Mbps" : "%.1f Mbps", (double)s->mbps);
+    // In display order; `keep` is the order they are given up in (high = last to go).
+    if (who[0])       { item[k].t = who;       item[k].bright = 0; item[k].keep = 3; k++; }
+    if (cut[0])       { item[k].t = cut;       item[k].bright = 1; item[k].keep = 5; k++; }
+    if (note[0])      { item[k].t = note;      item[k].bright = 1; item[k].keep = 6; k++; }
+    if (seeds[0])     { item[k].t = seeds;     item[k].bright = 0; item[k].keep = 4; k++; }
+    if (container[0]) { item[k].t = container; item[k].bright = 0; item[k].keep = 1; k++; }
+    if (mb[0])        { item[k].t = mb;        item[k].bright = 0; item[k].keep = 2; k++; }
+    for (i = 0; i < k; i++) shown[i] = 1;
+    for (;;) {
+      int drop = -1, lead = x > left;
+      need = x;
+      for (i = 0; i < k; i++) {
+        float w;
+        if (!shown[i]) continue;
+        w = item[i].t == who
+            ? (float)txt_line_trim(TXT_SRC_META, who, 255, 255, 255, 255, SRC_WHO_MAX_W).w
+            : (float)txt_line(TXT_SRC_META, item[i].t, 255, 255, 255, 255).w;
+        need += (lead ? 2 * NV_SRC_SLASH_GAP + (float)slash.w : 0.0f) + w;
+        lead = 1;
+      }
+      if (need <= limit) break;
+      for (i = 0; i < k; i++)
+        if (shown[i] && (drop < 0 || item[i].keep < item[drop].keep)) drop = i;
+      if (drop < 0) break;
+      shown[drop] = 0;
+    }
+    for (i = 0; i < k; i++) {
+      TxtLine l;
+      if (!shown[i]) continue;
+      if (x > left) {
+        x += NV_SRC_SLASH_GAP;
+        ink(slash, x, y, a);
+        x += (float)slash.w + NV_SRC_SLASH_GAP;
+      }
+      l = item[i].t == who
+          ? txt_line_trim(TXT_SRC_META, who, metaR, metaG, metaB, 255, SRC_WHO_MAX_W)
+          : txt_line(TXT_SRC_META, item[i].t, item[i].bright ? readyR : metaR,
+                     item[i].bright ? readyR : metaG, item[i].bright ? readyR + 4 : metaB, 255);
+      ink(l, x, y, a);
+      x += (float)l.w;
+    } }
+
+  // --- the right column: the size over the quality word, both flush right.
   if (s->sizeMB > 0) {
     TxtLine l;
     if (s->sizeMB >= 1024) snprintf(buf, sizeof buf, "%.1f GB", s->sizeMB / 1024.0);
     else                   snprintf(buf, sizeof buf, "%ld MB", s->sizeMB);
     l = txt_line(TXT_SRC_SIZE, buf, 244, 245, 248, 255);
-    ink(l, left + w - (float)l.w, top + NV_SRC_SIZE_Y, a);
+    ink(l, right - (float)l.w, top + NV_SRC_SIZE_Y, a);
   }
-  { const char *word = TIER_WORD[s->tier & 3];
-    const int *tint = TIER_INK[s->tier & 3];
-    float tw = txt_tracking(TXT_SRC_TIER, word, tint[0], tint[1], tint[2],
-                            -1, 0, 0, NV_SRC_TIER_TRACK);
-    float bw = NV_SRC_SEG_N * NV_SRC_SEG_W + (NV_SRC_SEG_N - 1) * NV_SRC_SEG_GAP;
-    float wordX = left + w - tw;
+  { static const int UNRATED_INK[3] = { 150, 152, 158 };
+    const int *tint = s->tier < 0 ? UNRATED_INK : TIER_INK[s->tier & 3];
+    float wordX = right - wordW;
     float wordY = capCentre(TXT_SRC_TIER, top + NV_SRC_META_Y - 6.0f, 26.0f);
-    // txt_tracking rasterises per COLOUR, so the black twin is a second cache
-    // entry — but there are only four tier words, so that is four in total.
     txt_tracking(TXT_SRC_TIER, word, 0, 0, 0,
-                 wordX, wordY + NV_SRC_SHADOW, a * NV_SRC_SHADOW_A,
-                 NV_SRC_TIER_TRACK);
+                 wordX, wordY + NV_SRC_SHADOW, a * NV_SRC_SHADOW_A, NV_SRC_TIER_TRACK);
     txt_tracking(TXT_SRC_TIER, word, tint[0], tint[1], tint[2],
-                 wordX, wordY, a, NV_SRC_TIER_TRACK);
-    // THE BAR STAYS WHITE. It is the redundant half of the pair, and tinting it
-    // too would make the row's loudest mark its quality rather than its
-    // resolution — the 4K chip is the one thing that may shout here.
-    segments(wordX - 14.0f - bw, top + NV_SRC_META_Y + 5.0f, s->tier, a); }
+                 wordX, wordY, a, NV_SRC_TIER_TRACK); }
 }
 
 // --- THE TABS -----------------------------------------------------------------
@@ -945,6 +1267,8 @@ static void tabs(float left, float w, float y, float lit, float a) {
   }
 }
 
+// Where the list's clip starts, set by stream_sheet_draw before the rows.
+static float listClipX, listClipTop;
 // ONE ROW: its card (or band) and its content, with its top edge at `y`.
 static void sheetRow(int row, float y, float cx, float cw, Uint32 now) {
   int i=filtered(row), sel=group==1 && focus==row;
@@ -960,14 +1284,24 @@ static void sheetRow(int row, float y, float cx, float cw, Uint32 now) {
                           sel?NV_SRC_CARD_FOCUS:NV_SRC_CARD_FILL)*anim);
     if(sel) gfx_rect(card,0,GFX_RING_INSET,0,NV_SRC_CARD_RING/NV_SRC_CARD_H,0,
                      rad,1,1,1,0.95f*anim); }
-  drawRow(&list[i],cx+NV_SRC_CARD_PADX,cw-2*NV_SRC_CARD_PADX,
-          y+(NV_SRC_CARD_H-NV_SRC_ROW_H)*0.5f,i==current,sel,now,
-          anim*(sel||i==current?1.0f:NV_SRC_DIM));
+  // THE RESOLUTION CELL: the card's own rounded shape, cut to its left
+  // NV_SRC_PANEL_W by the scissor so its left corners follow the card's and its
+  // right edge is square. The scissor is the list's clip narrowed, and the
+  // list's is put back after it.
+  { GfxRect card={cx,y,cw,NV_SRC_CARD_H};
+    float top=y>listClipTop?y:listClipTop;
+    if(y+NV_SRC_CARD_H>top) {
+      gfx_crop(cx,top,NV_SRC_PANEL_W,y+NV_SRC_CARD_H-top);
+      gfx_color(card,NV_SRC_CARD_R/NV_SRC_CARD_H,1,1,1,
+                (sel?NV_SRC_PANEL_FOCUS:NV_SRC_PANEL_REST)*anim);
+      gfx_crop(listClipX,listClipTop,NV_SRC_VEIL_W,NV_SCREEN_H-listClipTop);
+    } }
+  { float a=anim*(sel||i==current?1.0f:NV_SRC_DIM);
+    resCell(&list[i],cx,y,NV_SRC_CARD_H,sel,a);
+    drawRow(&list[i],cx+NV_SRC_PANEL_W+NV_SRC_PANEL_GAP,cx+cw-NV_SRC_CARD_PADX,
+            y+(NV_SRC_CARD_H-NV_SRC_ROW_H)*0.5f,i==current,sel,now,a); }
 #else
-  if(sel) gfx_rect((GfxRect){cx-NV_SRC_BAND_LEAD,y,NV_SRC_BAND_W,NV_SRC_ROW_H},
-                   0,GFX_MENU_FEATHER,0,NV_SRC_BAND_FADE/NV_SRC_BAND_W,0,0,
-                   1,1,1,NV_SRC_FOCUS_FILL*anim);
-  drawRow(&list[i],cx,cw,y,i==current,sel,now,anim*(sel?1.0f:NV_SRC_DIM));
+#error "the sources sheet's rows are cards; the band layout was retired with the resolution cell"
 #endif
 }
 
@@ -977,13 +1311,12 @@ static void sheetRow(int row, float y, float cx, float cw, Uint32 now) {
 // take, at the place they will land. It comes in with the last arrival rather
 // than a frame ahead of it, and an empty list has the sentence instead.
 static void placeholder(int nf, float cx, float cw, float fadeTop, Uint32 now) {
-  static const float CHIP_W[3]={58.0f,50.0f,88.0f};
-  float y=NV_SRC_TOP+nf*NV_SRC_ROW-scroll, a, x, p, ba;
-  float left=cx+NV_SRC_CARD_PADX, right=cx+cw-NV_SRC_CARD_PADX;
+  float y=NV_SRC_TOP+nf*NV_SRC_ROW-scroll, a, p, ba;
+  float left=cx+NV_SRC_PANEL_W+NV_SRC_PANEL_GAP, right=cx+cw-NV_SRC_CARD_PADX;
   float top=y+(NV_SRC_CARD_H-NV_SRC_ROW_H)*0.5f;
+  float mid=top+NV_SRC_CHIP_Y+NV_SRC_CHIP_H*0.5f;
   GfxRect card={cx,y,cw,NV_SRC_CARD_H};
   float rad=NV_SRC_CARD_R/NV_SRC_CARD_H;
-  int k;
   if(!nf || skelA<0.004f || y>NV_SCREEN_H) return;
   a=skelA*anim*anim_edge(y,fadeTop,NV_SRC_TOP-fadeTop)*fxIn(filtered(nf-1));
   if(a<=0.004f) return;
@@ -991,14 +1324,25 @@ static void placeholder(int nf, float cx, float cw, float fadeTop, Uint32 now) {
   ba=a*(0.06f+0.05f*p);
   gfx_color_over(card,rad,NV_SRC_INK_R,NV_SRC_INK_G,NV_SRC_INK_B,NV_SRC_CARD_BASE*a,
                  1,1,1,NV_SRC_CARD_FILL*NV_SRC_DIM*a);
-  for(x=left,k=0;k<3;k++) {
-    gfx_color((GfxRect){x,top+NV_SRC_CHIP_Y,CHIP_W[k],NV_SRC_CHIP_H},
-              NV_SRC_CHIP_R/NV_SRC_CHIP_H,1,1,1,ba);
-    x+=CHIP_W[k]+NV_SRC_CHIP_GAP;
-  }
-  gfx_color((GfxRect){left,top+NV_SRC_META_Y+4.0f,240.0f,16.0f},0.5f,1,1,1,ba);
+  // THE SHAPE OF A ROW: the resolution cell (cut to the card's left corners the
+  // way sheetRow cuts it), the resolution and the range inside it, one badge
+  // and the audio after it, the second line, and the size and word on the right.
+  { float t=y>listClipTop?y:listClipTop;
+    if(y+NV_SRC_CARD_H>t) {
+      gfx_crop(cx,t,NV_SRC_PANEL_W,y+NV_SRC_CARD_H-t);
+      gfx_color(card,rad,1,1,1,NV_SRC_PANEL_REST*a);
+      gfx_crop(listClipX,listClipTop,NV_SRC_VEIL_W,NV_SCREEN_H-listClipTop);
+    } }
+  { float c=cx+NV_SRC_PANEL_W*0.5f, m=y+NV_SRC_CARD_H*0.5f;
+    gfx_color((GfxRect){c-26.0f,m-24.0f,52.0f,28.0f},8.0f/28.0f,1,1,1,ba);
+    gfx_color((GfxRect){c-30.0f,m+12.0f,60.0f,10.0f},0.5f,1,1,1,ba); }
+  gfx_color((GfxRect){left,mid-NV_SRC_BADGE_H*0.5f,78.0f,NV_SRC_BADGE_H},
+            NV_SRC_BADGE_R/NV_SRC_BADGE_H,1,1,1,ba);
+  gfx_color((GfxRect){left+92.0f,mid-7.0f,120.0f,14.0f},0.5f,1,1,1,ba);
+  gfx_color((GfxRect){left,top+NV_SRC_META_Y+4.0f,220.0f,16.0f},0.5f,1,1,1,ba);
   gfx_color((GfxRect){right-96.0f,top+NV_SRC_SIZE_Y+4.0f,96.0f,24.0f},
             8.0f/24.0f,1,1,1,ba);
+  gfx_color((GfxRect){right-50.0f,top+NV_SRC_META_Y+2.0f,50.0f,12.0f},0.5f,1,1,1,ba);
 }
 
 // Three dots after the count, lit in turn, while the addons are still answering:
@@ -1053,6 +1397,7 @@ void stream_sheet_draw(Uint32 now) {
     float by=midT-(capC+txt_baseline(TXT_SRC_COUNT))*0.5f;
     // The count ONLY. The episode used to follow it when the sheet was opened
     // from the player, and it is already on screen in the player behind.
+    // The count is what the sheet lists: only the chosen cut's, when it filters.
     snprintf(count,sizeof count,"%d found",n);
     { TxtLine c=txt_line_trim(TXT_SRC_COUNT,count,132,135,142,255,cw-(float)title.w-340.0f);
       txt_draw_alpha(c,cx+(float)title.w+18.0f,by,anim);
@@ -1111,6 +1456,8 @@ void stream_sheet_draw(Uint32 now) {
   // ends with that air under it.
   gfx_crop(x,fadeTop,NV_SRC_VEIL_W,NV_SCREEN_H-fadeTop);
   pointer_clip(x,fadeTop,NV_SRC_VEIL_W,NV_SCREEN_H-fadeTop);
+  listClipX=x; listClipTop=fadeTop;
+  lengthYardstick();
   nf=nFiltered();
   // THE PLAYING CARD STICKS UNDER THE TABS. Once the list has scrolled it past the
   // first row's place it stays there, so what is on screen is always in view

@@ -643,7 +643,7 @@ void dui_draw(Uint32 now) {
     char line[160];
     snprintf(line, sizeof line, "%s%s%s",
              KIND_LABEL[kindSel],
-             cat ? "  ·  " : "",
+             cat ? "  /  " : "",
              cat ? cat->title : "");
     // The grid-size button takes the right end of the title row, and the
     // context line moves in to sit beside it.

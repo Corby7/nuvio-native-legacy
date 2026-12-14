@@ -34,7 +34,7 @@ static void asLog(const char *text) {
 typedef struct {
   unsigned gen;          // the subtitle this job is for
   MkvHead head;
-  char url[1024];
+  char url[NV_URL_MAX];
   char language[8];
   double *starts, *ends; // the subtitle's lines, copied
   int n;
@@ -50,7 +50,7 @@ static int waiting;          // an addon subtitle is loaded and the header await
 
 // The Cues of the last stream read. Only the worker touches it, and only one
 // worker runs at a time: switching subtitles on one film costs no second read.
-static char cacheUrl[1024];
+static char cacheUrl[NV_URL_MAX];
 static MkvCue *cache;
 static int cacheN;
 static char cacheWhy[80];
@@ -141,15 +141,15 @@ static void apply(const AutoSyncResult *r, unsigned gen) {
   if (!subtitle_retime(gen, r->scale, r->offset)) return;
   // Said the way the owner sees it: "+1.3 s" is the subtitle now coming LATER.
   if (r->scale != 1.0)
-    snprintf(m, sizeof m, "Subtitles synced  \xc2\xb7  %+.1f s, frame rate adjusted", r->offset);
+    snprintf(m, sizeof m, "Subtitles synced  /  %+.1f s, frame rate adjusted", r->offset);
   else
-    snprintf(m, sizeof m, "Subtitles synced  \xc2\xb7  %+.1f s", r->offset);
+    snprintf(m, sizeof m, "Subtitles synced  /  %+.1f s", r->offset);
   player_toast(m, 1);
 }
 
 void autosync_pump(void) {
   static MkvHead head;
-  char url[1024];
+  char url[NV_URL_MAX];
   unsigned g;
   Job *j;
   pthread_t thread;

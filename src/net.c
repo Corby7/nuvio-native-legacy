@@ -588,6 +588,10 @@ static char *net_download_internal(const char *url, int seconds, long *size,
 // Whether this thread's last download ran out of time — see net_timed_out.
 static __thread int timedOut;
 int net_timed_out(void) { return timedOut; }
+// Whether it was answered 404/410 — see net_not_found.
+static __thread int notFound;
+int net_not_found(void) { return notFound; }
+void net_clear_not_found(void) { notFound = 0; }
 
 static char *net_download_internal2(const char *url, int seconds, long *size,
                                   const char *const *header, int *status,
@@ -598,6 +602,7 @@ static char *net_download_internal2(const char *url, int seconds, long *size,
   double t0;
   if (status) *status = 0;
   timedOut = 0;
+  notFound = 0;
   if (!url || !*url || blockedHost(url) || !openHandle()) return NULL;
   b.cap = cap;
   c = handleTake(url, &own);
@@ -650,6 +655,7 @@ static char *net_download_internal2(const char *url, int seconds, long *size,
     // caller asked for the status: a credential that has been refused is refused
     // whoever happened to make the call.
     if (http == 401 && notify401) notify401(url);
+    notFound = http == 404 || http == 410;
     if (!r && http >= 400 && !status) {
       handleGive(c, own, list, url);
       free(b.p);

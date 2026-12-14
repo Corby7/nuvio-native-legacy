@@ -76,6 +76,16 @@ static _Atomic int sourceChosen = -2;   // release/acquire entre verificacao e U
 // can answer with subtitles timed for it rather than for the title in general.
 static void playSource(const Stream *s) {
   static char local[4200];
+  // THE CUT THIS EPISODE IS NOW PLAYING IN, for its resume point (sourcepref.h).
+  // Only on a title where the cut means something: two versions in the list, or
+  // a version already chosen.
+  { const CatItem *ci = cat_item(player_index());
+    if (ci && ci->imdb[0] &&
+        (stream_versions() >= 2 || sourcepref_edition(ci->imdb)[0])) {
+      int t = 0, e = 0;
+      player_episode_current(&t, &e);
+      sourcepref_played(ci->imdb, t, e, s->edition[0] ? s->edition : "STANDARD");
+    } }
   addons_subtitles_file(s->videoHash, s->videoSize, s->file);
   player_set_source(proxy_wrap(s->url, s->headers, local, sizeof local));
 }
@@ -122,6 +132,25 @@ static int aheadChosen, aheadT, aheadE;
 static unsigned aheadGen, aheadAsked;
 static _Atomic Uint32 aheadAt;
 static char aheadTarget[64];
+// THE TITLE'S REMEMBERED CHOICE, BOTH HALVES: the version the score should
+// favour (stream_want_edition) and the source to try first. Every walk asks
+// through here, so a cut chosen once holds on the next episode too.
+// THE CUT TO PLAY. With the sources tabs by version, the title's version (or
+// the cut the episode's resume point was saved in, sourcepref_edition_for).
+// With them by addon nothing on screen chooses a version, so only the resume
+// point's cut counts: Resume still lands in the scene it left.
+static const char *cutFor(const CatItem *ci, int season, int episode) {
+  if (settings_source_tabs_versions())
+    return sourcepref_edition_for(ci->imdb, season, episode);
+  return sourcepref_played_cut(ci->imdb, season, episode);
+}
+static int preferFor(const CatItem *ci, int season, int episode) {
+  const char *cut;
+  if (!ci || !ci->imdb[0]) { stream_want_edition(NULL); return -1; }
+  cut = cutFor(ci, season, episode);
+  stream_want_edition(cut);
+  return sourcepref_pick_as(ci->imdb, cut);
+}
 static void *checkAhead(void *u) {
   unsigned gen = 0;
   (void)u;
@@ -164,6 +193,9 @@ static void openTitle(const HomeItem *it) {
   // for the same reason, and with the hero switched off there is no rect at all.
   // Those get the plain full-bleed fade the closing already uses.
   int shared = screen == SCREEN_HOME && !seeall_is_open() && settings_hero_on();
+  // The search's cards are posters with a real rect on screen: the page grows
+  // out of the pressed card (detail.c, cardOrigin) instead of fading over it.
+  if (!shared && screen == SCREEN_SEARCH && it && it->rect.w > 1.0f) shared = 2;
   if (it && it->art) detail_open(it, shared);
 }
 
@@ -750,7 +782,7 @@ void app_update(float dt, Uint32 now) {
         aheadAsked = stream_list_gen();
         aheadT = aheadE = 0;
         detail_ep_focus(&aheadT, &aheadE);
-        stream_prefer(sourcepref_pick(ci->imdb));
+        stream_prefer(preferFor(ci, aheadT, aheadE));
         atomic_store(&aheadDone, 0);
         atomic_store(&aheadBusy, 1);
         if (pthread_create(&t, NULL, checkAhead, NULL) == 0) pthread_detach(t);
@@ -853,6 +885,10 @@ void app_update(float dt, Uint32 now) {
       mark("source: checking early");
       triedEarly = 1;
       verifyEarly = 1;
+      { const CatItem *ci = cat_item(player_index());
+        int t = 0, e = 0;
+        player_episode_current(&t, &e);
+        stream_want_edition(ci && ci->imdb[0] ? cutFor(ci, t, e) : NULL); }
       stream_prefer(-1);
       sourcePicked = -1;
       waitingSource = 2;
@@ -869,7 +905,9 @@ void app_update(float dt, Uint32 now) {
     // Play/Resume on the title page, a new episode from the sheet, and the next
     // episode. Nothing remembered gives -1, and the walk runs as it always did.
     { const CatItem *ci = cat_item(player_index());
-      stream_prefer(ci && ci->imdb[0] ? sourcepref_pick(ci->imdb) : -1); }
+      int t = 0, e = 0;
+      player_episode_current(&t, &e);
+      stream_prefer(preferFor(ci, t, e)); }
     sourcePicked = -1;
     waitingSource = 2;
     sourceChosen = -2;
@@ -914,6 +952,21 @@ void app_update(float dt, Uint32 now) {
     }
   }
 
+  // A VERSION TAB chosen in the sources sheet: the title remembers it at once,
+  // and the check ahead of Play runs again on the cut that will now play.
+  { char word[24];
+    if (stream_sheet_chose_version(word, sizeof word)) {
+      int title = player_is_open() ? player_index() : detail_index();
+      const CatItem *ci = cat_item(title);
+      if (ci && ci->imdb[0]) {
+        int t = 0, e = 0;
+        if (player_is_open()) player_episode_current(&t, &e);
+        else detail_ep_focus(&t, &e);
+        sourcepref_store_edition(ci->imdb, word);
+        stream_prefer(preferFor(ci, t, e));
+        aheadAsked = 0;
+      }
+    } }
   int source;
   if (waitingSource != 2 && stream_sheet_chose(&source)) {
     const Stream *s = stream_item(source);
@@ -1056,6 +1109,14 @@ void app_update(float dt, Uint32 now) {
     if (i >= 0 && waitingSource != 2) {
       const CatItem *ci = cat_item(i);
       player_open(i, NULL);
+      // Out of the home's hero, when it is showing this title: the art grows to
+      // full screen and the logo flies to the loading screen's centre, the way the
+      // title screen opens — rather than the player fading up over the shelves.
+      { GfxRect from; float texW;
+        if (screen == SCREEN_HOME && !detail_is_open() &&
+            home_hero_handoff(i, &from, &texW))
+        { GfxRect hero; home_hero_rect(&hero.x, &hero.y, &hero.w, &hero.h);
+          player_open_from_home(from, texW, hero); } }
       player_set_episode(ci ? ci->season : 0, ci ? ci->episode : 0);
       if (fromStart) player_start_over();
       // The series' episode list, for the next-episode card and the episode
@@ -1180,7 +1241,9 @@ void app_draw(Uint32 now) {
       gfx_dim_group = gfx_content_dim = 1.0f - (menuOver ? menu_veil() : 0.0f);
       gfx_clear_dimmed(); }
     pointer_accept(0);
-    detail_draw_bg(now);
+    { int bgOver = detail_bg_over_screen();
+    if (!bgOver) detail_draw_bg(now);
+    player_draw_under();
     if (!detail_covers_screen() && !seeall_covers_screen() && !listadd_covers_screen()) {
       pointer_accept(owner == OWN_SCREEN);
       switch (screen) {
@@ -1192,6 +1255,9 @@ void app_draw(Uint32 now) {
         default:              home_draw(now);       break;
       }
     }
+    // Opening out of a search card: the card and its ground go OVER the results.
+    pointer_accept(0);
+    if (bgOver) detail_draw_bg(now); }
     pointer_accept(owner == OWN_SEEALL);
     if (!detail_covers_screen()) seeall_draw(now);
     pointer_accept(owner == OWN_LISTADD);

@@ -1382,7 +1382,7 @@ static void quiet(const char *s, float x, float y, float w, float a) {
 // that says what KIND of thing it is — always survives.
 static void valueTail(TxtStyle vs, TxtStyle ts, const char *value, const char *tail,
                       float x, float yc, float room, int ink, int grey, float a) {
-  TxtLine dot = txt_line(ts, "\xc2\xb7", grey, grey, grey, 255);
+  TxtLine dot = txt_line(ts, "/", grey, grey, grey, 255);
   TxtLine lt = txt_line(ts, tail && *tail ? tail : "", grey, grey, grey, 255);
   float tw = tail && *tail ? 12.0f * 2 + dot.w + lt.w : 0.0f;
   TxtLine lv = txt_line_trim(vs, value, ink, ink, ink, 255, room - tw > 60.0f ? room - tw : 60.0f);

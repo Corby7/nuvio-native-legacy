@@ -99,14 +99,19 @@
 // is nothing better to choose, and it means the band at 100% is the full-screen
 // hero exactly, which is what makes the preference read as one continuous size.
 #define NV_HERO_FIT_CLEAR_X  1248.0f
-#define NV_HERO_FIT_FADE_Y    691.0f
+// THE VERTICAL ONE NO LONGER WAITS FOR y 691 (2026-12-14). Opening there left the
+// first row's cards (y ~616) on untouched art, so on a bright backdrop they sat on
+// a lit picture. It opens at y 324, as GFX_HERO_FULL's eased field does, and the
+// eased curve is still near zero for the first 100px, so the copy above keeps
+// its picture.
+#define NV_HERO_FIT_FADE_Y    324.0f
 // The bounds those two are held to, in 0..1 of the band. The minimum edge exists
 // for the SMALL sizes, where the band starts to the right of where the ramp would
 // clear: it is then not making ground for anything, but the left edge still has to
 // dissolve instead of being cut.
 #define NV_HERO_FIT_EDGE_MIN   0.18f
 #define NV_HERO_FIT_EDGE_MAX   0.70f
-#define NV_HERO_FIT_FADE_MIN   0.40f
+#define NV_HERO_FIT_FADE_MIN   0.25f   // 324 over a band ~1000+ tall at 90-100%
 #define NV_HERO_FIT_FADE_MAX   0.92f
 
 // The aspect the band is built at before the art has decoded, and the range a
@@ -407,6 +412,25 @@
 #define NV_LD_HERO_SIN   35
 #define NV_LD_HERO_META  26
 #define NV_LD_HERO_SEC   24
+// THE RESUME LINE that replaced "N MINUTES LEFT" (the 2026-12 "H1" pick from the
+// studio pitches): a play glyph, "Resume", a short bar in the cards' own #F5F5F5
+// over a faint track, and the time left. Taller than the old tracked caps line:
+// the 22px label and the glyph need the room. The synopsis still gets 3 lines.
+#define NV_LD_HERO_RESUME  28
+#define NV_HERO_RESUME_ICON  16.0f   // the play glyph
+#define NV_HERO_RESUME_GAP   10.0f   // glyph -> label
+#define NV_HERO_RESUME_SEP   18.0f   // label -> bar -> time
+#define NV_HERO_RESUME_BAR_W 200.0f
+#define NV_HERO_RESUME_BAR_H   4.0f
+#define NV_HERO_RESUME_TRACK 0.22f   // the track's alpha, white
+#define NV_HERO_RESUME_GAP_Y 20.0f   // meta -> resume -> synopsis
+// The outlined IMDb tag at the end of the meta line (TXT_SRC_CHIP inside a ring).
+#define NV_HERO_IMDB_PADX       7.0f
+#define NV_HERO_IMDB_PADY       2.0f
+#define NV_HERO_IMDB_BORDER     2.0f
+#define NV_HERO_IMDB_BORDER_A   0.55f
+#define NV_HERO_IMDB_RADIUS     5.0f
+#define NV_HERO_IMDB_SCORE_GAP  9.0f
 // The IMDb chip at the end of the hero's meta line. NV_HERO_IMDB_W is the width the
 // mark is DRAWN at — the web app's 40px badge — with its height following the file's
 // own aspect. NV_HERO_IMDB_GAP is the space between the "•" and that mark: the line's
@@ -443,7 +467,7 @@
 // • September 4, 2026 • IMDb 6.9" — five tokens where the port had six or seven.
 #define NV_HERO_META_INK   0.62f   // the tokens
 #define NV_HERO_META_DOT   0.34f   // the separators, and this is the whole trick
-#define NV_HERO_META_SEP  12.0f    // the space each side of a dot (282 -> 305.2)
+#define NV_HERO_META_SEP  14.0f    // each side of a slash: the H1 design's 14, was 12 around a dot
 // The line is TWO groups with 14 between them: what the title IS (provider, type,
 // genre) and then its NUMBERS (year, runtime, score). The gap is a second, quieter
 // readability device — it splits the line without adding a mark.
@@ -534,6 +558,11 @@
 // Effect: from ~6.6 to ~7.8 posters per screen, and the row stops looking sparse —
 // which was the opposite of the defect the old comment claimed to fix.
 #define NV_CARD_GAP      24.0f
+// THE WIDE ROWS GET MORE AIR: 36 between their cards, from the 2026-12 studio
+// pitches. 24 is a poster's gutter; on a 384-419px card that grows on focus it left
+// the row reading as one strip of stills. Continue watching and the collection rows
+// (the streaming services) use it; the poster rows keep 24.
+#define NV_WIDE_CARD_GAP 36.0f
 // From the bottom of a row's cards to the top of the next row's title. It is TWO
 // numbers in the web and not one: `.home-track` closes with `padding-bottom: 16px`
 // (components.css:7415) and `.home-modern-rows-scroll` — the flex column the rows
@@ -663,6 +692,8 @@
 // a thin one that grows on focus, an artwork-tinted one and the old 6px full-bleed
 // bar with its track. GFX_CW_CARD draws no track at all.
 #define NV_CW_FILL_H        4.0f
+// The space between the card's bold "S1 E1" and the episode's name, at rest.
+#define NV_CW_CODE_GAP      8.0f
 // SEATED ON THE HERO: every Continue watching card carries a fallen shadow and a
 // 1px light hairline on its own edge, so it reads as an object in front of the
 // backdrop rather than a hole cut into it. Option 7 of the "Continue watching
@@ -671,7 +702,7 @@
 #define NV_CW_SHADOW_DROP  14.0f
 #define NV_CW_SHADOW_A      0.50f
 #define NV_CW_HAIRLINE      1.0f
-#define NV_CW_HAIRLINE_A    0.12f
+#define NV_CW_HAIRLINE_A    0.06f
 #define NV_CW_BAR_MINW     12.0f   // .home-continue-progress span { min-width }
 // Below this the title counts as NOT STARTED and gets no bar at all. The same 2
 // the detail screen's episode card has always used, where under it the dashed
@@ -785,6 +816,7 @@
 #define NV_FT_ROW_TITLE 28
 // .home-modern-hero-secondary: 18/600 in the signed-in session.
 #define NV_FT_HERO_SEC   18   // --modern-hero-secondary-size (212*0.085)
+#define NV_FT_HERO_RESUME 22  // "Resume" on the hero, 700
 #define NV_FT_HERO_META  21   // --modern-hero-meta-size (212*0.1), weight 500
 // .home-hero-description at the MODERN rule's 24/1.45, and NOT the 22/30 that
 // `.legacy-webos` hands the C3 (components.css:19453). A deliberate divergence: the
@@ -1574,7 +1606,10 @@
 //   subtitle   margin-top 4, 20/400, line-height normal      -> 4 + 24.2
 //   track      padding 16px 64px 32px 16px, gap 24
 #define NV_SEARCH_ROW_SUB     37.6f   // row top -> the origin line (33.6 + 4)
-#define NV_SEARCH_ROW_RAIL    77.8f   // row top -> the cards (33.6 + 4 + 24.2 + 16)
+// row top -> the cards. The HOME's row head (title line box + 16), not the web's
+// 77.8: that one made room for a "from <addon>" line, and the rows are pooled
+// across addons now and carry none — the title floated 40px over its cards.
+#define NV_SEARCH_ROW_RAIL    NV_LEGACY_ROW_HEAD_H
 // 0, NOT the web's 16px .search-results-track padding-left: that indent put the
 // posters and their names 16px right of the row title and origin above them, and
 // on the TV the two left edges visibly disagree. At 0 the cards share the one
@@ -1597,8 +1632,8 @@
 // carried a comment saying so. `transform-origin: top`, so the poster's top edge
 // stays put and the growth goes downwards.
 #define NV_SEARCH_CARD_FOCUS  1.05f
-// 77.8 + 445.0 + 32 (track padding-bottom) + 32 (.search-results-row margin-bottom)
-#define NV_SEARCH_ROW_STEP   586.8f
+// the rail + 445.0 + 32 (track padding-bottom) + 32 (.search-results-row margin-bottom)
+#define NV_SEARCH_ROW_STEP   (NV_SEARCH_ROW_RAIL + NV_SEARCH_CARD_H + 64.0f)
 // The "See All" button at the end of a track: 100x100, round, `align-self:
 // center` with `margin: 0 0 80px 32px`. Centring acts on the MARGIN box, so the
 // 80 below pushes the circle up: (445.0 - 180) / 2 = 132.5 from the top of the
@@ -1724,7 +1759,7 @@
 #define NV_DD_SEL_H        80.0f
 #define NV_DD_SEL_PADX     36.0f
 #define NV_DD_SEL_GAP      24.0f   // value -> chevron
-#define NV_DD_SEL_DOT      16.0f   // either side of the tail's dot
+#define NV_DD_SEL_DOT      16.0f   // value -> tail, no separator
 #define NV_DD_SEL_BORDER    1.0f   // the hair line at rest
 #define NV_DD_SEL_FOCUS_BG  0.188f // rgb(48,48,48)
 #define NV_FT_DD_SEL        30
@@ -1844,6 +1879,10 @@
 // Measured: on the page's background NO structure smaller than ~250px survives — it
 // is practically a gradient of blotches. A bias of 5.5 preserved too much detail.
 #define NV_BLUR_STEP       2.4f   // the gaussian's step, in texels of the target
+// The pause backdrop's own step: one 9-tap pass has sigma 2.078 x step texels, and
+// a texel of the 480 target is 4 screen px, so 1.2 is ~10px on screen (2.4 was ~20).
+#define NV_PAUSE_BLUR_STEP 1.2f
+#define NV_PAUSE_BLUR_PASSES 1   // the pause backdrop's gaussian iterations (the glass uses NV_BACKDROP_PASSES)
 // THE SIDE MENU'S GLASS: the size the strip ends up blurred at, and how often it
 // is re-grabbed.
 //
@@ -2596,6 +2635,33 @@
 #define NV_FT_SRC_SIZE    30  // the file size
 #define NV_FT_SRC_TIER    17  // BEST / GOOD / FAIR / POOR
 #define NV_SRC_TIER_TRACK  1.4f  // 0.08em at 17px
+// THE RESOLUTION CELL (2026-12, "W3" on the options canvas). The resolution
+// left the chip row for a column of its own at the card's left edge, full
+// height, because it is the one fact a source is chosen by. At rest the cell is
+// a faint lift of the card; on focus it turns WHITE with dark ink and the card
+// keeps its ring, so the cursor is the brightest thing on the sheet without the
+// whole row going white.
+#define NV_FT_SRC_RES     38  // "4K", "SD", and the "?" of an unknown one
+#define NV_FT_SRC_RES_S   28  // "1080p", "720p": five characters in the same cell
+#define NV_FT_SRC_RANGE   13  // "DOLBY VISION", "HDR10", "SDR" under it
+#define NV_SRC_RANGE_TRACK 1.0f
+#define NV_SRC_PANEL_W   112.0f
+#define NV_SRC_PANEL_REST 0.07f  // the cell's white lift at rest, over the card
+#define NV_SRC_PANEL_FOCUS 0.96f // and on focus: near-opaque white
+#define NV_SRC_PANEL_GAP  24.0f  // the cell's edge to the first chip
+// THE BADGES left in the chip row (REMUX, the cut) are a step smaller than the
+// chips they replace: they are now the second fact on the row, not the first.
+#define NV_FT_SRC_BADGE   16
+#define NV_SRC_BADGE_H    32.0f
+#define NV_SRC_BADGE_R     8.0f
+#define NV_SRC_BADGE_PADX 10.0f
+#define NV_SRC_BADGE_TRACK 1.2f
+// The air between the audio and the codec after the badges: a gap, never a
+// glyph — the owner did not want a separator on that line.
+#define NV_SRC_TECH_GAP   18.0f
+// THE SLASH between the facts of the second line, as the detail and home meta
+// lines draw it (detail.c, drawSep): this much air either side.
+#define NV_SRC_SLASH_GAP  12.0f
 
 // THE PAUSE OVERLAY — what comes up when playback has sat paused with nobody
 // touching the remote: the paused frame goes behind a blur and the title

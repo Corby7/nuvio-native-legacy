@@ -105,6 +105,22 @@ int main(void) {
   { unsigned char junk[64] = { 0x1C, 0x53, 0xBB, 0x6B, 0x88 };
     assert(mkv_cues_parse(junk, 5, &h, &c) == -1); }
 
+  // tests/fixtures/chapters.mkv: 30 s of video, chapters Prologue 0-3, Opening
+  // 3-8, Part A 8-20, Ending 20-27, Preview 27-30 (ffmpeg's mux).
+  { FILE *g = fopen("tests/fixtures/chapters.mkv", "rb");
+    unsigned char buf[8192];
+    long m;
+    assert(g);
+    m = (long)fread(buf, 1, sizeof buf, g);
+    fclose(g);
+    mkv_head_parse(buf, m, &h);
+    assert(near(h.duration, 30.0) || fabs(h.duration - 30.0) < 1.01);
+    assert(h.nChapters == 5);
+    assert(!strcmp(h.chapters[1].title, "Opening") && near(h.chapters[1].start, 3.0) &&
+           near(h.chapters[1].end, 8.0));
+    assert(!strcmp(h.chapters[3].title, "Ending") && near(h.chapters[3].start, 20.0));
+    assert(!strcmp(h.chapters[4].title, "Preview") && near(h.chapters[4].end, 30.0)); }
+
   free(file);
   puts("mkv: ok");
   return 0;

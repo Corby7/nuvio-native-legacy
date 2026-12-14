@@ -58,7 +58,8 @@ static GLuint snapFbo = 0, snapTex = 0;
 static int snapW = 0, snapH = 0;
 // Two targets: the gaussian blur is separable, so one pass writes into the second
 // and the other comes back to the first.
-static GLuint borderFbo[4] = {0,0,0,0}, borderTex[4] = {0,0,0,0};
+// [4] is the blur's DESCENT level, at twice the pairs' size: see gfx_blur_generate.
+static GLuint borderFbo[5] = {0,0,0,0,0}, borderTex[5] = {0,0,0,0,0};
 static int borderW = 0, borderH = 0;
 
 static const char *VS =
@@ -83,7 +84,7 @@ static const char *VS_DETAIL =
   "uniform mediump vec2  uPar;\n"
   "uniform mediump float uAspect;\n"
   "uniform mediump float uTexAsp;\n"
-  "uniform mediump vec4  uCell;\n"
+  "uniform NV_UV_P vec4  uCell;\n"
   "varying NV_UV_P vec2 vUv;\n"
   "varying NV_UV_P vec2 vUvz;\n"
   "void main(){\n"
@@ -128,9 +129,11 @@ static const char *VS_COVER =
   "uniform mediump vec2  uPar;\n"
   "uniform mediump float uAspect;\n"
   "uniform mediump float uTexAsp;\n"
+  "uniform NV_UV_P vec4 uCell;\n"
   "varying NV_UV_P vec2 vUv;\n"
   "varying NV_UV_P vec2 vCov;\n"
   "varying NV_UV_P vec2 vRamp;\n"
+  "varying NV_UV_P vec2 vScr;\n"
   "varying mediump float vScrim;\n"
   "void main(){\n"
   "  vUv = aPos;\n"
@@ -141,10 +144,20 @@ static const char *VS_COVER =
   "    else          c.x = (c.x - 0.5) * ra + 0.5;\n"
   "  }\n"
   "  vCov = c;\n"
+  // The vertical ramp LANDS at the band's base or at screen y 994 (0.9204 of
+  // 1080, where GFX_HERO_FULL's lands), whichever is higher. At 95-100% the base
+  // is the screen's, and landing there left the art lit behind the cards and the
+  // second row. uCell is the band's screen rect (heroCell), so e is in the band's
+  // own 0..1; s + 0.05 keeps the division away from zero.
   "  float s = clamp(uPar.y, 0.05, 0.98);\n"
-  "  vec2 r = vec2(aPos.x / max(uPar.x, 0.02), (aPos.y - s) / (1.0 - s));\n"
+  "  float e = clamp((0.9204 - uCell.y) / max(uCell.w, 0.001), s + 0.05, 1.0);\n"
+  "  vec2 r = vec2(aPos.x / max(uPar.x, 0.02), (aPos.y - s) / (e - s));\n"
   "  vRamp = (r * 255.0 + 0.5) / 256.0;\n"
   "  vScrim = ((1.0 - aPos.y) * 255.0 + 0.5) / 256.0;\n"
+  // GFX_HERO_FIT only: where this corner of the band is on the SCREEN, 0..1, from
+  // the band's rect that gfx_hero_fit puts in uCell. Not from uRect: the cached
+  // composite draws the band as a quad over a whole offscreen target.
+  "  vScr = uCell.xy + aPos * uCell.zw;\n"
   "  vec2 p = uRect.xy + aPos * uRect.zw;\n"
   "  gl_Position = vec4(p.x/uScreen.x*2.0-1.0, 1.0-p.y/uScreen.y*2.0, 0.0, 1.0);\n"
   "}\n";
@@ -167,7 +180,7 @@ static const char *FS_HEAD =
   "uniform float uAspect;\n"
   "uniform float uAA;      // half-ramp of the edge, in the SDF's units\n"
   "uniform float uTexAsp;   // w/h of the TEXTURE; 0 = do not adjust\n"
-  "uniform vec4  uCell;     // xy offset + zw scale into the texture; 0,0,1,1 = all\n"
+  "uniform NV_UV_P vec4 uCell; // xy offset + zw scale into the texture; 0,0,1,1 = all\n"
   "uniform mediump float uDim; // gfx_dim_group: every mode's colour times this\n"
   // DITHER FOR THE LONG SCRIMS. A black ramp over a LIGHT picture spends its
   // 8-bit alpha steps on large luminance jumps, and across a 600px veil each step
@@ -550,37 +563,41 @@ static const char *FS_BODY[GFX_NMODES] = {
   // coverage (65% of the width instead of 45%) and the depth. That makes sense:
   // with the art filling the whole screen, the text needs more dark ground under it.
   //
-  // THE VERTICAL RAMP IS NO LONGER THE WEB'S, deliberately (option 7 of the
-  // "Continue watching over the hero" sheet, picked by the owner 2026-11-06). The
-  // web's opened at 64% (y 691), which left the top 76px of the first row's cards
-  // (y 615) on untouched art: on a bright backdrop their top edges dissolved into
-  // the picture while their scrims read as slabs. It now lays a BED under the row:
-  // nothing above y 500, 0.42 at the row's title (590), 0.62 at 680, 0.80 at 808,
-  // 0.93 at 920, solid by 1010 — the art stays as texture behind the shelf.
-  // GFX_HERO_VEIL's avF carries the same stops for the trailer.
+  // NONE OF THE RAMPS ARE THE WEB'S ANY MORE (option 6 of the "Hero → Continue
+  // watching" canvas, without its tint, picked by the owner 2026-12-14). The web's
+  // stops, and the bed that replaced its vertical one on 2026-11-06, were straight
+  // pieces joined at knees: each knee read as a band across the picture, and the
+  // last one left a line where the art stopped above the second row. Now three
+  // EASED fields, the shape Google's JetStream TV sample builds from straight ones
+  // (bottom, left, and a diagonal out of the bottom-left corner):
   //
-  // EXCEPT THE LAST PIECE, which EASES OUT instead of running straight. Here the art
-  // reaches down behind the first row of cards, and a linear ramp arriving at solid
-  // on a slope leaves a line where it lands: the picture visibly stopped at the
-  // cards' feet. 1-(1-u)^2 starts at nearly the slope of the piece before it (3.5
-  // against 3.7) and arrives with none, so the art settles into the page.
+  //   av  down the screen: smootherstep from y 324 to solid at y 994, raised to
+  //       0.75 so it is already ~0.5 at the cards' top (y 620) and the row sits on
+  //       a bed, not on half-lit art. No slope at either end, so no line.
+  //   ah  from the left: 1 - smoothstep over the left 78%, ^0.9, peak 0.94 — ground
+  //       for the copy that clears with no vertical edge.
+  //   ap  a pool out of a point just off the bottom-left corner, in screen heights
+  //       (x scaled by 16:9 so it is round), at 0.55: it deepens the corner where
+  //       the copy and the focused card are and thins to nothing top-right, so the
+  //       darkness has no straight horizon.
+  //
+  // Combined with a + b - a*b, then dithered (nvDither): the ramp is 670px long and
+  // on a bright backdrop its 8-bit steps band on the OLED. The pow is guarded at
+  // zero so the untouched art gets no dither speckle.
+  // GFX_HERO_VEIL's focus 1 carries the same three for the trailer.
   "void main(){\n"
   "  vec3 c = texture2D(uTex, clamp(cover(vUv), 0.0, 1.0)).rgb;\n"
   "  vec3 bg = " NV_COLOR_BACKGROUND_GLSL ";\n"
-  "  float y = vUv.y;\n"
-  "  float uz = 1.0 - clamp((y-0.852)/0.083,0.0,1.0);\n"
-  "  float av = clamp((y-0.463)/0.083,0.0,1.0)*0.42\n"
-  "           + clamp((y-0.546)/0.084,0.0,1.0)*0.20\n"
-  "           + clamp((y-0.630)/0.118,0.0,1.0)*0.18\n"
-  "           + clamp((y-0.748)/0.104,0.0,1.0)*0.13\n"
-  "           + (1.0 - uz*uz)*0.07;\n"
-  "  float t = vUv.x/0.65;\n"
-  "  float ah = 1.0 - clamp(t/0.22,0.0,1.0)*0.10\n"
-  "                 - clamp((t-0.22)/0.24,0.0,1.0)*0.10\n"
-  "                 - clamp((t-0.46)/0.30,0.0,1.0)*0.38\n"
-  "                 - clamp((t-0.76)/0.24,0.0,1.0)*0.42;\n"
-  "  ah *= step(vUv.x, 0.65);\n"
-  "  c = mix(c, bg, clamp(ah + av - ah*av, 0.0, 1.0));\n"
+  "  float v = clamp((vUv.y - 0.30) / 0.62, 0.0, 1.0);\n"
+  "  v = v*v*v*(v*(v*6.0 - 15.0) + 10.0);\n"
+  "  float av = v > 0.0 ? pow(v, 0.75) : 0.0;\n"
+  "  float h = 1.0 - smoothstep(0.0, 0.78, vUv.x);\n"
+  "  float ah = h > 0.0 ? pow(h, 0.9) * 0.94 : 0.0;\n"
+  "  vec2 p = (vUv - vec2(-0.05, 1.08)) * vec2(1.7778, 1.0);\n"
+  "  float ap = (1.0 - smoothstep(0.30, 1.75, length(p))) * 0.55;\n"
+  "  float a = ah + av - ah*av;\n"
+  "  a = a + ap - a*ap;\n"
+  "  c = mix(c, bg, nvDither(clamp(a, 0.0, 1.0)));\n"
   "  gl_FragColor = vec4(c, uColor.a);\n"
   "}\n",
 
@@ -988,9 +1005,11 @@ static const char *FS_BODY[GFX_NMODES] = {
   //   uPar.x  the x the horizontal ramp clears at — the copy's right edge plus air
   //   uPar.y  the y the vertical one starts at    — the first row's title
   //
-  // The horizontal SHAPE is GFX_HERO_FULL's, stop for stop (0.12/0.12/0.38/0.38
-  // over 0.22/0.24/0.30/0.24), because it is making the same thing: ground for the
-  // same copy, in the same typeface, at the same size. Only its width moves.
+  // The horizontal SHAPE is what GFX_HERO_FULL used until 2026-12-14, stop for stop
+  // (0.12/0.12/0.38/0.38 over 0.22/0.24/0.30/0.24), because it is making the same
+  // thing: ground for the same copy, in the same typeface, at the same size. Only
+  // its width moves. GFX_HERO_FULL has since gone to eased fields (see there), so
+  // the band at 100% is no longer that hero exactly.
   //
   // The vertical one is written as fractions of what is LEFT below uPar.y, so the
   // ramp always lands exactly on the band's base whatever the start.
@@ -1007,15 +1026,26 @@ static const char *FS_BODY[GFX_NMODES] = {
   // two ramps' own coordinates — x over the clearing point, y from its start
   // over what is left below it — so every stop here is a constant.
   // The stops themselves live in lutTex (lutHeroH and lutHeroV in C).
+  //
+  // A THIRD FIELD, the corner pool GFX_HERO_FULL has (see there), in SCREEN space
+  // (vScr), so it sits on the copy and the focused card whatever the band's size.
+  // Its distance is squared here and the falloff read from lutTex's free channel
+  // (row 1, alpha: lutHeroPool), so it costs a dot and a texture read, no sqrt.
+  // 3.61 is the largest squared distance the LUT spans (1.9 screen heights).
   "varying NV_UV_P vec2 vCov;\n"
   "varying NV_UV_P vec2 vRamp;\n"
+  "varying NV_UV_P vec2 vScr;\n"
   "uniform sampler2D uLut;\n"
   "void main(){\n"
   "  vec3 c = texture2D(uTex, clamp(vCov, 0.0, 1.0)).rgb;\n"
   "  vec3 bg = " NV_COLOR_BACKGROUND_GLSL ";\n"   // #0d0d0d
   "  float ah = texture2D(uLut, vec2(vRamp.x, 0.25)).r;\n"
   "  float av = texture2D(uLut, vec2(vRamp.y, 0.25)).g;\n"
-  "  c = mix(c, bg, clamp(ah + av - ah*av, 0.0, 1.0));\n"
+  "  NV_UV_P vec2 q = (vScr - vec2(-0.05, 1.08)) * vec2(1.7778, 1.0);\n"
+  "  float ap = texture2D(uLut, vec2((dot(q, q) / 3.61 * 255.0 + 0.5) / 256.0, 0.75)).a;\n"
+  "  float a = ah + av - ah*av;\n"
+  "  a = a + ap - a*ap;\n"
+  "  c = mix(c, bg, nvDither(clamp(a, 0.0, 1.0)));\n"
   "  gl_FragColor = vec4(c, uColor.a);\n"
   "}\n",
 
@@ -1188,17 +1218,23 @@ static const char *FS_BODY[GFX_NMODES] = {
 
   // GFX_LOGO — the art inside an enlarged quad, its rectangle's edge ramped over
   // one device pixel. See the note in gfx.h.
+  //
+  // uv, uCell and the edge maths in NV_UV_P (highp): the Mali runs mediump as
+  // fp16, and the player's breathing logo scales by 4% over two seconds. In fp16
+  // uCell.zw (~1.006) has a step of 1/1024 and uv in [0.5, 1) one of 1/2048, so
+  // the art's mapping did not grow, it JUMPED from one representable value to the
+  // next — the breath went in visible steps at 60 fps. See FS_SDF's note.
   "void main(){\n"
-  "  vec2 uv = uCell.xy + vUv * uCell.zw;\n"
+  "  NV_UV_P vec2 uv = uCell.xy + vUv * uCell.zw;\n"
   "  vec4 g = texture2D(uTex, clamp(uv, 0.0, 1.0));\n"
   // The art's size in device pixels, and each fragment's distance inside its
   // edge in those pixels: +0.5 makes a pixel half-covered at the edge itself.
-  "  vec2 e = min(uv, 1.0 - uv) * (uPar / uCell.zw) + 0.5;\n"
+  "  NV_UV_P vec2 e = min(uv, 1.0 - uv) * (uPar / uCell.zw) + 0.5;\n"
   "  float c = clamp(e.x, 0.0, 1.0) * clamp(e.y, 0.0, 1.0);\n"
   // THE FILL: uRadius is how much of the art, from the left, is drawn (1 = all).
   // Its leading edge is a 10px ramp that starts wholly off the art at 0 and ends
   // wholly past it at 1, so neither end needs a special case.
-  "  float w = uPar.x / uCell.z;\n"
+  "  NV_UV_P float w = uPar.x / uCell.z;\n"
   "  float f = clamp((uRadius * (w + 10.0) - uv.x * w) / 10.0, 0.0, 1.0);\n"
   "  float a = g.a * c * f;\n"
   "  if (a <= 0.002) discard;\n"
@@ -1355,31 +1391,36 @@ static const char *FS_BODY[GFX_NMODES] = {
   "  float avB = clamp((y-0.820)/0.072,0.0,1.0)*0.25\n"
   "            + clamp((y-0.892)/0.063,0.0,1.0)*0.40\n"
   "            + clamp((y-0.955)/0.045,0.0,1.0)*0.35;\n"
-  "  float uzF = 1.0 - clamp((y-0.852)/0.083,0.0,1.0);\n"
-  "  float avF = clamp((y-0.463)/0.083,0.0,1.0)*0.42\n"
-  "            + clamp((y-0.546)/0.084,0.0,1.0)*0.20\n"
-  "            + clamp((y-0.630)/0.118,0.0,1.0)*0.18\n"
-  "            + clamp((y-0.748)/0.104,0.0,1.0)*0.13\n"
-  "            + (1.0 - uzF*uzF)*0.07;\n"
-  "  float s = clamp(uPar.y, 0.05, 0.98), d = 1.0 - s;\n"
-  "  float avT = clamp((y-s)/(d*0.34),0.0,1.0)*0.30\n"
-  "            + clamp((y-(s+d*0.34))/(d*0.30),0.0,1.0)*0.40\n"
-  "            + clamp((y-(s+d*0.64))/(d*0.36),0.0,1.0)*0.30;\n"
+  // focus 1: GFX_HERO_FULL's three eased fields. The corner pool is folded into
+  // ahF (a + b - a*b is associative), so the mix below needs no fourth term.
+  "  float vF = clamp((y - 0.30) / 0.62, 0.0, 1.0);\n"
+  "  vF = vF*vF*vF*(vF*(vF*6.0 - 15.0) + 10.0);\n"
+  "  float avF = vF > 0.0 ? pow(vF, 0.75) : 0.0;\n"
+  "  float hF = 1.0 - smoothstep(0.0, 0.78, vUv.x);\n"
+  "  vec2 pF = (vUv - vec2(-0.05, 1.08)) * vec2(1.7778, 1.0);\n"
+  "  float apF = (1.0 - smoothstep(0.30, 1.75, length(pF))) * 0.55;\n"
+  // uCell is the trailer's rect on the screen (home.c sets it, as gfx_hero_fit does
+  // for the still), so focus 2 and 3 land where GFX_HERO_FIT's vertex stage lands
+  // and carry its corner pool: the video sits under the still's own fades.
+  "  float s = clamp(uPar.y, 0.05, 0.98);\n"
+  "  float e = clamp((0.9204 - uCell.y) / max(uCell.w, 0.001), s + 0.05, 1.0);\n"
+  // focus 2 and 3: GFX_HERO_FIT's eased curves (lutHeroV, lutHeroH), worked out
+  // here. Its corner pool is not: it needs the band's screen rect, which the
+  // trailer's draw does not carry.
+  "  float vT = clamp((y - s) / (e - s), 0.0, 1.0);\n"
+  "  vT = vT*vT*vT*(vT*(vT*6.0 - 15.0) + 10.0);\n"
+  "  float avT = vT > 0.0 ? pow(vT, 0.75) : 0.0;\n"
   "  float cx = max(uPar.x, 0.02);\n"
-  "  float tB = vUv.x/0.45, tF = vUv.x/0.65, tT = vUv.x/cx;\n"
+  "  float tB = vUv.x/0.45, tT = vUv.x/cx;\n"
   "  float ahB = 1.0 - clamp(tB/0.22,0.0,1.0)*0.14\n"
   "                  - clamp((tB-0.22)/0.24,0.0,1.0)*0.30\n"
   "                  - clamp((tB-0.46)/0.30,0.0,1.0)*0.40\n"
   "                  - clamp((tB-0.76)/0.24,0.0,1.0)*0.16;\n"
-  "  float ahF = 1.0 - clamp(tF/0.22,0.0,1.0)*0.10\n"
-  "                  - clamp((tF-0.22)/0.24,0.0,1.0)*0.10\n"
-  "                  - clamp((tF-0.46)/0.30,0.0,1.0)*0.38\n"
-  "                  - clamp((tF-0.76)/0.24,0.0,1.0)*0.42;\n"
-  "  float ahT = 1.0 - clamp(tT/0.22,0.0,1.0)*0.12\n"
-  "                  - clamp((tT-0.22)/0.24,0.0,1.0)*0.12\n"
-  "                  - clamp((tT-0.46)/0.30,0.0,1.0)*0.38\n"
-  "                  - clamp((tT-0.76)/0.24,0.0,1.0)*0.38;\n"
-  "  ahB *= step(vUv.x, 0.45); ahF *= step(vUv.x, 0.65); ahT *= step(vUv.x, cx);\n"
+  "  float ahF = hF > 0.0 ? pow(hF, 0.9) * 0.94 : 0.0;\n"
+  "  ahF = ahF + apF - ahF*apF;\n"
+  "  float hT = 1.0 - smoothstep(0.0, 1.0, tT);\n"
+  "  float ahT = hT > 0.0 ? pow(hT, 0.9) : 0.0;\n"
+  "  ahB *= step(vUv.x, 0.45);\n"
   // focus 3: the top band's ramps with a SMOOTH horizontal one, for a trailer
   // narrower than the art. The four linear pieces end on their steepest stretch,
   // and over a white frame that end reads as a vertical line; 1 - smoothstep has
@@ -1397,6 +1438,9 @@ static const char *FS_BODY[GFX_NMODES] = {
   "  float av = mix(mix(avB, avF, full), avT, fit);\n"
   "  float ah = mix(mix(mix(ahB, ahF, full), ahT, fit), ahS, soft);\n"
   "  float a = clamp(ah + av - ah*av, 0.0, 1.0);\n"
+  "  vec2 qT = (uCell.xy + vUv * uCell.zw - vec2(-0.05, 1.08)) * vec2(1.7778, 1.0);\n"
+  "  float apT = (1.0 - smoothstep(0.30, 1.75, length(qT))) * 0.55 * fit;\n"
+  "  a = a + apT - a*apT;\n"
   "  gl_FragColor = vec4(" NV_COLOR_BACKGROUND_GLSL ", a * uColor.a);\n"
   "}\n",
 
@@ -1633,23 +1677,37 @@ static void programsToCache(unsigned long long key, GetProgramBinaryFn get) {
 // channel a ramp the shaders used to evaluate per fragment, as a function of a
 // 0..1 coordinate. Row 0 (v = 0.25): R GFX_HERO_FIT's horizontal ramp, G its
 // vertical one, B GFX_CW_CARD's scrim, A GFX_DETAIL's vignette. Row 1 (v = 0.75):
-// R GFX_VEIL_PLAYER's band, G GFX_VEIL_POOL's falloff, B GFX_SRC_VEIL's ramp.
+// R GFX_VEIL_PLAYER's band, G GFX_VEIL_POOL's falloff, B GFX_SRC_VEIL's ramp,
+// A GFX_HERO_FIT's corner pool.
 // Past either end the texture clamps to its edge texel, which is what the
 // shaders' own clamps did.
 static GLuint lutTex;
 
+// GFX_HERO_FIT's three fields, EASED (2026-12-14; they were straight pieces, and
+// each joint read as a band). The same curves as GFX_HERO_FULL's, which works them
+// out per fragment; here they are only ever looked up.
+//   H  1 - smoothstep from the band's left edge to the clearing point, ^0.9. It
+//      peaks at 1, not GFX_HERO_FULL's 0.94: the band's left edge is not the
+//      screen's, and 6% of art left there showed as a vertical line.
+//   V  smootherstep from NV_HERO_FIT_FADE_Y to the band's base, ^0.75: no slope at
+//      either end, so neither where it starts nor where it lands shows as a line
+//   Pool  by SQUARED distance (q = d^2 / 3.61) from just off the bottom-left
+//      corner, in screen heights: 1 - smoothstep(0.30, 1.75, d), at 0.55
+static float lutSmooth(float a, float b, float x) {
+  float t = fminf(fmaxf((x - a) / (b - a), 0.0f), 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
 static float lutHeroH(float t) {
-  float ah = 1.0f;
-  #define RAMP(a, w, k) ah -= fminf(fmaxf((t - (a)) / (w), 0.0f), 1.0f) * (k)
-  RAMP(0.00f, 0.22f, 0.12f); RAMP(0.22f, 0.24f, 0.12f);
-  RAMP(0.46f, 0.30f, 0.38f); RAMP(0.76f, 0.24f, 0.38f);
-  #undef RAMP
-  return t > 1.0f ? 0.0f : ah;
+  float h = 1.0f - lutSmooth(0.0f, 1.0f, t);
+  return h > 0.0f ? powf(h, 0.9f) : 0.0f;
 }
 static float lutHeroV(float v) {
-  return fminf(fmaxf(v / 0.34f, 0.0f), 1.0f) * 0.30f
-       + fminf(fmaxf((v - 0.34f) / 0.30f, 0.0f), 1.0f) * 0.40f
-       + fminf(fmaxf((v - 0.64f) / 0.36f, 0.0f), 1.0f) * 0.30f;
+  v = fminf(fmaxf(v, 0.0f), 1.0f);
+  v = v * v * v * (v * (v * 6.0f - 15.0f) + 10.0f);
+  return v > 0.0f ? powf(v, 0.75f) : 0.0f;
+}
+static float lutHeroPool(float q) {
+  return (1.0f - lutSmooth(0.30f, 1.75f, sqrtf(q * 3.61f))) * 0.55f;
 }
 static float lutCwScrim(float u) {
   float s = 0.96f;
@@ -1707,7 +1765,7 @@ static void lutBuilds(void) {
     r1[0] = lutByte(lutVeilPlayer(x));
     r1[1] = lutByte(lutVeilPool(x));
     r1[2] = lutByte(lutSrcVeil(x));
-    r1[3] = 255;
+    r1[3] = lutByte(lutHeroPool(x));
   }
   glGenTextures(1, &lutTex);
   glActiveTexture(GL_TEXTURE1);
@@ -2361,7 +2419,8 @@ int gfx_blur_start(int w, int h) {
   borderW = w; borderH = h;
   // 0/1 = the detail's pair (the gaussian's ping-pong), 2/3 = the home's pair
   if (!createsTarget(0, w, h) || !createsTarget(1, w, h) ||
-      !createsTarget(2, w, h) || !createsTarget(3, w, h)) {
+      !createsTarget(2, w, h) || !createsTarget(3, w, h) ||
+      !createsTarget(4, w * 2, h * 2)) {
     gfx_blur_shutdown();
     printf("blur unavailable: carrying on without it\n");
     return 0;
@@ -2382,19 +2441,35 @@ void gfx_blur_generate(int via, unsigned int tex, float texAspect) {
   glDisable(GL_BLEND);
   glViewport(0, 0, borderW, borderH);
 
-  glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[a0]);
+  // THE DESCENT, as the glass's (see "THE DOWNSCALE IS MOST OF THE BLUR" below):
+  // the art is a 1920 hero, and drawn straight into the 480 target GL_LINEAR read
+  // four of every sixteen pixels — point-sampling, which survived the gaussian as
+  // a crunchy, rasterized pause screen. Two halvings, 1920 -> 960 -> 480, each a
+  // footprint four taps really do cover.
+  glViewport(0, 0, borderW * 2, borderH * 2);
+  glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[4]);
   gfx_tex_aspect_current = texAspect;
   gfx_rect(full, tex, GFX_SNAP, 0, 0, 0, 0.0f, 0, 0, 0, 1.0f);
   gfx_tex_aspect_current = 0.0f;
+  glViewport(0, 0, borderW, borderH);
+  glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[a0]);
+  // pary = 1: every draw here turns the picture over once, and the gaussian's
+  // passes come in pairs, so before this step the count was odd only by the art's
+  // own draw, which is what gfx_blur_draw expects. This copy adds one; the flip
+  // takes it back out.
+  gfx_rect(full, borderTex[4], GFX_SNAP, 0, 0.0f, 1.0f, 0.0f, 0, 0, 0, 1.0f);
 
   // The step is larger than one texel: with a one-texel step the blur barely
   // covers 4px of the target, which stretched 4x still leaves the image's
-  // structure visible.
-  float px = NV_BLUR_STEP / (float)borderW, py = NV_BLUR_STEP / (float)borderH;
-  glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[a1]);
-  gfx_rect(full, borderTex[a0], GFX_BLUR, 0, px, 0.0f, 0.0f, 0, 0, 0, 1.0f);
-  glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[a0]);
-  gfx_rect(full, borderTex[a1], GFX_BLUR, 0, 0.0f, py, 0.0f, 0, 0, 0, 1.0f);
+  // structure visible. ONE pass, not the glass's three: the pause screen sits
+  // over the paused frame itself, and at three it smeared into a wash.
+  float px = NV_PAUSE_BLUR_STEP / (float)borderW, py = NV_PAUSE_BLUR_STEP / (float)borderH;
+  for (int i = 0; i < NV_PAUSE_BLUR_PASSES; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[a1]);
+    gfx_rect(full, borderTex[a0], GFX_BLUR, 0, px, 0.0f, 0.0f, 0, 0, 0, 1.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, borderFbo[a0]);
+    gfx_rect(full, borderTex[a1], GFX_BLUR, 0, 0.0f, py, 0.0f, 0, 0, 0, 1.0f);
+  }
 
   glEnable(GL_BLEND);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2411,7 +2486,7 @@ void gfx_blur_draw(int via, GfxRect r, float alpha) {
 }
 
 void gfx_blur_shutdown(void) {
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 5; i++) {
     if (borderFbo[i]) { glDeleteFramebuffers(1, &borderFbo[i]); borderFbo[i] = 0; }
     if (borderTex[i]) { glDeleteTextures(1, &borderTex[i]); borderTex[i] = 0; }
   }
@@ -2663,6 +2738,7 @@ void gfx_glass_shutdown(void) { glassShutdown(&glassPanel); }
 typedef struct {
   GLuint src;                  // the art; 0 = empty
   float px, py, rw, rh, asp;   // the ramps, the band's shape, the art's aspect
+  float rx, ry;                 // where it sits: the corner pool is in screen space
 } HeroKey;
 typedef struct {
   HeroKey k;
@@ -2675,9 +2751,16 @@ static HeroCache hc[HC_N];
 static struct { HeroKey k; unsigned frame; } hcAsked[HC_N];
 static unsigned hcClock;
 
+// GFX_HERO_FIT's uCell: the band's rect as a fraction of the screen, which the
+// vertex stage turns into vScr for the corner pool. The mode samples its art
+// through vCov, never uCell, so the sprite-sheet meaning does not apply to it.
+static GfxRect heroCell(float x, float y, float w, float h) {
+  return (GfxRect){ x / NV_SCREEN_W, y / NV_SCREEN_H, w / NV_SCREEN_W, h / NV_SCREEN_H };
+}
 static int heroKeySame(const HeroKey *a, const HeroKey *b) {
   return a->src == b->src && a->px == b->px && a->py == b->py &&
-         a->rw == b->rw && a->rh == b->rh && a->asp == b->asp;
+         a->rw == b->rw && a->rh == b->rh && a->asp == b->asp &&
+         a->rx == b->rx && a->ry == b->ry;
 }
 
 static void heroCacheForgets(GLuint tex) {
@@ -2715,8 +2798,11 @@ static void heroCacheBuilds(void) {
     // so the art's is scaled by the same factor to keep the crop the band had.
     gfx_tex_aspect_current = c->k.asp > 0.0f
       ? c->k.asp * (NV_SCREEN_W / NV_SCREEN_H) / (c->k.rw / c->k.rh) : 0.0f;
-    gfx_rect((GfxRect){ 0, 0, NV_SCREEN_W, NV_SCREEN_H }, c->k.src, GFX_HERO_FIT, 0,
-             c->k.px, c->k.py, 0, 0, 0, 0, 1.0f);
+    { GfxRect cell = gfx_tex_cell_current;
+      gfx_tex_cell_current = heroCell(c->k.rx, c->k.ry, c->k.rw, c->k.rh);
+      gfx_rect((GfxRect){ 0, 0, NV_SCREEN_W, NV_SCREEN_H }, c->k.src, GFX_HERO_FIT, 0,
+               c->k.px, c->k.py, 0, 0, 0, 0, 1.0f);
+      gfx_tex_cell_current = cell; }
     gfx_tex_aspect_current = asp;
     gfx_dim_group = dim;
     glEnable(GL_BLEND);
@@ -2728,7 +2814,7 @@ static void heroCacheBuilds(void) {
 }
 
 void gfx_hero_fit(GfxRect r, GLuint tex, float px, float py, float alpha) {
-  HeroKey k = { tex, px, py, r.w, r.h, gfx_tex_aspect_current };
+  HeroKey k = { tex, px, py, r.w, r.h, gfx_tex_aspect_current, r.x, r.y };
   int i, slot = -1;
   if (!tex || r.w <= 1.0f || r.h <= 1.0f) return;
   for (i = 0; i < HC_N; i++)
@@ -2738,7 +2824,10 @@ void gfx_hero_fit(GfxRect r, GLuint tex, float px, float py, float alpha) {
       return;
     }
   // Not held: drawn the old way, and queued if it was asked for last frame too.
-  gfx_rect(r, tex, GFX_HERO_FIT, 0, px, py, 0, 0, 0, 0, alpha);
+  { GfxRect cell = gfx_tex_cell_current;
+    gfx_tex_cell_current = heroCell(r.x, r.y, r.w, r.h);
+    gfx_rect(r, tex, GFX_HERO_FIT, 0, px, py, 0, 0, 0, 0, alpha);
+    gfx_tex_cell_current = cell; }
   for (i = 0; i < HC_N; i++)
     if (heroKeySame(&hcAsked[i].k, &k)) break;
   if (i < HC_N) {

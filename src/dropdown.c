@@ -49,22 +49,18 @@ void dd_pill(GfxRect r, const char *label, const char *value,
     gfx_icon(ch, "chevron_down", luma, luma, luma, alpha); }
 }
 
-// "value · tail": the value in Medium, the dot NV_DD_SEL_DOT each side. Returns
-// the width; `draw` 0 only measures.
+// "value  tail": the value in Medium, the tail in grey NV_DD_SEL_DOT after it, with
+// no separator (2026-12). Returns the width; `draw` 0 only measures.
 static float selectCopy(const char *value, const char *tail, float x, float yc,
                         float a, int draw) {
   TxtLine lv = txt_line(TXT_DD_SEL, value, 255, 255, 255, 255);
   float w = (float)lv.w;
   if (draw) txt_draw_alpha(lv, x, yc - (float)lv.h * 0.5f, a);
   if (tail && *tail) {
-    TxtLine ld = txt_line(TXT_DETWEB_SEA_EPS, "\xc2\xb7", 179, 179, 179, 255);
     TxtLine lt = txt_line(TXT_DETWEB_SEA_EPS, tail, 179, 179, 179, 255);
-    if (draw) {
-      txt_draw_alpha(ld, x + w + NV_DD_SEL_DOT, yc - (float)ld.h * 0.5f, a);
-      txt_draw_alpha(lt, x + w + NV_DD_SEL_DOT * 2 + (float)ld.w,
-                     yc - (float)lt.h * 0.5f, a);
-    }
-    w += NV_DD_SEL_DOT * 2 + (float)ld.w + (float)lt.w;
+    if (draw)
+      txt_draw_alpha(lt, x + w + NV_DD_SEL_DOT, yc - (float)lt.h * 0.5f, a);
+    w += NV_DD_SEL_DOT + (float)lt.w;
   }
   return w;
 }

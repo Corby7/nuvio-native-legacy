@@ -380,6 +380,12 @@ static const struct { int body, weight; } STYLES[TXT_NFONTS] = {
   { 21, WEIGHT_MEDIUM  },   // TXT_SRCP_GHOST
   // The Up next card's button label: Skip intro's weight, on the same kind of pill.
   { NV_FT_NEXT_BTN, WEIGHT_MEDIUM },   // TXT_NEXT_BTN
+  { NV_FT_HERO_META, WEIGHT_BOLD  },   // TXT_HERO_META_B
+  { NV_FT_HERO_RESUME, WEIGHT_BOLD },  // TXT_HERO_RESUME
+  { NV_FT_SRC_RES,   WEIGHT_BOLD    },  // TXT_SRC_RES
+  { NV_FT_SRC_RES_S, WEIGHT_BOLD    },  // TXT_SRC_RES_S
+  { NV_FT_SRC_RANGE, WEIGHT_BOLD    },  // TXT_SRC_RANGE
+  { NV_FT_SRC_BADGE, WEIGHT_BOLD    },  // TXT_SRC_BADGE
 };
 
 // A FALLBACK FOR WHAT INTER DOES NOT HAVE.

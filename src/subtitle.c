@@ -458,6 +458,98 @@ static void kindSet(const char *url, const char *kind) {
   pthread_mutex_unlock(&lock);
 }
 
+// --- SUBTITLE FILES, DOWNLOADED ONCE ---------------------------------------------
+//
+// One file was fetched again for every use: when its row came on screen (to tell
+// SRT from VTT), when it was chosen, and every time it was chosen again. The RAW
+// bytes are kept, because the probe and the load convert them with different
+// language hints. A failure is not remembered (the next ask retries), and a
+// second ask while the first is out waits for it instead of sending the same
+// request beside it. Files are tens of KB: 32 of them under a 6 MB ceiling hold
+// a whole subtitle list, evicting the longest unused first.
+#define BODY_MAX   32
+#define BODY_BYTES (6L * 1024 * 1024)
+typedef struct { char *url, *raw; long n; unsigned long used; int pending; } Body;
+static Body bodies[BODY_MAX];
+static long bodyBytes;
+static unsigned long bodyClock;
+static pthread_mutex_t bodyLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bodyCond = PTHREAD_COND_INITIALIZER;
+
+static void bodyFree(Body *b) {
+  if (b->raw) bodyBytes -= b->n;
+  free(b->url); free(b->raw);
+  memset(b, 0, sizeof *b);
+}
+
+static Body *bodyFind(const char *url) {
+  int i;
+  for (i = 0; i < BODY_MAX; i++)
+    if (bodies[i].url && !strcmp(bodies[i].url, url)) return &bodies[i];
+  return NULL;
+}
+
+// A free slot, emptying the least recently used complete one when there is none.
+// NULL when every slot is a download in flight.
+static Body *bodySlot(void) {
+  int i, oldest = -1;
+  for (i = 0; i < BODY_MAX; i++) {
+    if (!bodies[i].url) return &bodies[i];
+    if (!bodies[i].pending && (oldest < 0 || bodies[i].used < bodies[oldest].used)) oldest = i;
+  }
+  if (oldest < 0) return NULL;
+  bodyFree(&bodies[oldest]);
+  return &bodies[oldest];
+}
+
+// The file's bytes, a copy the caller frees; NULL on failure.
+static char *fetchBody(const char *url, int seconds, long *size) {
+  Body *e;
+  char *raw, *copy;
+  long n = 0;
+  *size = 0;
+  pthread_mutex_lock(&bodyLock);
+  while ((e = bodyFind(url)) && e->pending) pthread_cond_wait(&bodyCond, &bodyLock);
+  if (e && e->raw && (copy = malloc((size_t)e->n + 1))) {
+    memcpy(copy, e->raw, (size_t)e->n + 1);
+    *size = e->n;
+    e->used = ++bodyClock;
+    pthread_mutex_unlock(&bodyLock);
+    return copy;
+  }
+  if ((e = bodySlot()) && (e->url = strdup(url))) e->pending = 1;
+  else e = NULL;
+  pthread_mutex_unlock(&bodyLock);
+
+  raw = net_download_bin(url, seconds, &n);
+
+  pthread_mutex_lock(&bodyLock);
+  if (e) {
+    e->pending = 0;
+    if (!raw || n <= 0 || n > BODY_BYTES / 4 || !(e->raw = malloc((size_t)n + 1))) {
+      bodyFree(e);
+    } else {
+      memcpy(e->raw, raw, (size_t)n);
+      e->raw[n] = 0;
+      e->n = n;
+      e->used = ++bodyClock;
+      bodyBytes += n;
+      while (bodyBytes > BODY_BYTES) {
+        int i, oldest = -1;
+        for (i = 0; i < BODY_MAX; i++)
+          if (bodies[i].raw && &bodies[i] != e &&
+              (oldest < 0 || bodies[i].used < bodies[oldest].used)) oldest = i;
+        if (oldest < 0) break;
+        bodyFree(&bodies[oldest]);
+      }
+    }
+    pthread_cond_broadcast(&bodyCond);
+  }
+  pthread_mutex_unlock(&bodyLock);
+  *size = raw ? n : 0;
+  return raw;
+}
+
 static void *probe(void *unused) {
   (void)unused;
   for (;;) {
@@ -470,7 +562,7 @@ static void *probe(void *unused) {
     if (!url) { prober = 0; pthread_mutex_unlock(&lock); return NULL; }
     pthread_mutex_unlock(&lock);
     { long size = 0; const char *charset = "";
-      char *raw = net_download_bin(url, 15, &size);
+      char *raw = fetchBody(url, 15, &size);
       char *body = raw ? subcharset_utf8(raw, size, "", &charset) : NULL;
       kindSet(url, body ? bodyKind(body) : "?");
       free(raw); free(body); }
@@ -507,7 +599,7 @@ static void dropCues(void) { free(cues); free(reach); cues=NULL; reach=NULL; nCu
 
 static void *download(void *u) {
   Request *p=u; long size=0; const char *charset="";
-  char *raw=net_download_bin(p->url,20,&size),*body=raw?subcharset_utf8(raw,size,p->language,&charset):NULL;
+  char *raw=fetchBody(p->url,20,&size),*body=raw?subcharset_utf8(raw,size,p->language,&charset):NULL;
   SubtitleCue *v=NULL; double *r=NULL;
   int n=body?subtitle_parse(body,&v):0,i;
   if(body)kindSet(p->url,bodyKind(body));

@@ -288,6 +288,11 @@ const char *cat_progress_file(int profile, char *dst, unsigned long size);
 
 int cat_index_by_imdb(const char *imdb);
 
+// Changes every time an index into the catalogue may have come to point at a
+// different title (anything but an append at the end). A screen that holds
+// indices across frames — the search's rows — rebuilds them when it does.
+int cat_revision(void);
+
 // Appends a title at the END and returns the index, or -1. For a title that came
 // from outside the catalogue (an actor's filmography, "More like this"). See the
 // note about the block swap in catalog.c.

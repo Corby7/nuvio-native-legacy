@@ -50,9 +50,21 @@ typedef struct {
   unsigned char strip[16];
 } MkvTrack;
 
+// One chapter of the file's default edition, for the skip markers (intro.c):
+// a release that names its chapters "Opening" and "Ending" says exactly where
+// they are in THIS cut, which no online database can.
+#define MKV_MAX_CHAPTERS 32
+typedef struct {
+  double start, end;  // seconds; end -1 when the file does not say
+  char title[48];     // the first ChapterDisplay's string, "" when none
+} MkvChapter;
+
 typedef struct {
   MkvTrack tracks[MKV_MAX_TRACKS];
   int nTracks;
+  double duration;               // seconds, from Info; 0 unknown
+  MkvChapter chapters[MKV_MAX_CHAPTERS];
+  int nChapters;                 // hidden and disabled chapters left out
   long long cuesAt;              // file offset of the Cues element; -1 unknown
   long long segmentAt;           // file offset of the Segment's payload; -1 unknown
   unsigned long long scale;      // TimestampScale: nanoseconds per tick

@@ -346,6 +346,16 @@ static float entryV = 0.0f;      // its velocity: the opening runs on anim_sprin
 // page last drew the logo, w 0 when it drew none.
 static int     fromDetail = 0;
 static GfxRect flyFrom;
+// THE SAME HANDOFF FROM THE HOME (player_open_from_home): Continue watching straight
+// into the player. `fromDetail` is set too — everything above holds, the page
+// underneath is simply the home — and this says which. The home's hero grows to full
+// screen on `entry` (player_home_progress) and is the backdrop for the flight, so the
+// player's own copy of the art only comes in once it has landed. `flyTexW` is the
+// width the home asked for its logo at (tex_get_width), so the flight draws the very
+// texture that was on screen instead of decoding another.
+static int     fromHome = 0;
+static float   flyTexW = 0.0f;
+static GfxRect heroRest;   // the home's hero art rect at rest: the art grows from it
 static int     flying = 0;   // the last frame drew the logo on its flight path
 static Uint32 lastInput = 0;
 // When the screen opened: the loading logo's pulse counts from here, so it always
@@ -571,7 +581,7 @@ static void reportFailure(const char *stage, const char *reason, int notify) {
   if (!notify) return;
 
   // It names the title, so a notice can never be mistaken for one about another.
-  snprintf(failNotice, sizeof failNotice, "Playback problem logged · %s%s · %s",
+  snprintf(failNotice, sizeof failNotice, "Playback problem logged / %s%s / %s",
            name, trailerMode ? " trailer" : "", reason);
   failNoticeAt = SDL_GetTicks();
 }
@@ -1007,7 +1017,8 @@ static void openSession(int indexCatalog, const char *url) {
   { const CatItem *ci = cat_item(idx);
     if (ci && ci->imdb[0]) parental_request(ci->imdb); }
   playing = 1; visible = 1; anim = 0.0f; entry = 0.0f; entryV = 0.0f;
-  fromDetail = 0; flyFrom = (GfxRect){ 0, 0, 0, 0 }; flying = 0;
+  fromDetail = 0; fromHome = 0; flyTexW = 0.0f;
+  flyFrom = (GfxRect){ 0, 0, 0, 0 }; flying = 0;
   reqSources = errorSource = reqTracks = reqNextT = reqNextE = reqDetails = 0;
   startImage = 0;
   nextDismissed = 0; nextElapsed = 0; nextTouched = 0; nextSel = 0; skipTouched = 0;
@@ -1076,9 +1087,48 @@ int player_is_open(void)    { return is_open; }
 
 void player_open_from_detail(GfxRect from) {
   if (!is_open) return;
-  fromDetail = 1;
+  fromDetail = 1; fromHome = 0;
   flyFrom = from;
 }
+
+void player_open_from_home(GfxRect from, float texW, GfxRect hero) {
+  if (!is_open) return;
+  fromDetail = 1; fromHome = 1;
+  flyFrom = from; flyTexW = texW; heroRest = hero;
+}
+
+// THE ART, UNDER THE HOME, while the entrance runs: what detail_draw_bg does for home
+// -> title screen, on the same terms. It grows from the hero's rect on `entry`, comes
+// up front-loaded beneath the hero's own copy of the picture, and the hero dissolves
+// into it early (homeHandover) while everything is still moving. Drawn on top and
+// swapped in at the end, as it first was, the hero's gradient going away read as a
+// snap in the brightness once the movement had stopped.
+//
+// GFX_DETAIL's vignette, eased out over the second half: anchored to the growing
+// rect it is what keeps a banded hero's edges from being hard lines mid-flight, and
+// at strength 0 it is the plain picture the player draws on its own once it lands.
+void player_draw_under(void) {
+  if (!fromHome || !player_handing_off()) return;
+  const CatItem *c = cat_item(idx);
+  const char *art = (c && c->backdrop[0]) ? c->backdrop : NULL;
+  GLuint tex = art ? tex_get_hero(art) : 0;
+  if (!tex) return;
+  float p = entry;
+  GfxRect r = { heroRest.x * (1.0f - p), heroRest.y * (1.0f - p),
+                heroRest.w + (NV_SCREEN_W - heroRest.w) * p,
+                heroRest.h + (NV_SCREEN_H - heroRest.h) * p };
+  float e = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
+  float alpha = anim_clamp(e * 3.0f, 0.0f, 1.0f);
+  float vig = 1.0f - anim_clamp((p - 0.45f) / 0.5f, 0.0f, 1.0f);
+  gfx_tex_aspect_current = tex_aspect(art);
+  gfx_rect(r, tex, GFX_DETAIL, vig, 1.0f, 0, 0.0f, 0, 0, 0, alpha);
+  gfx_tex_aspect_current = 0.0f;
+}
+
+float player_home_progress(void) {
+  return (fromHome && player_handing_off()) ? entry : 0.0f;
+}
+int player_home_logo_in_flight(void) { return fromHome && player_logo_in_flight(); }
 // Until the art has all but covered the page. Past 0.98 what is left of the page is
 // under two percent of the art's opacity, and the veil over both darkens it further.
 //
@@ -2194,7 +2244,7 @@ void player_update(float dt, Uint32 now) {
           now - settleAt > PLR_SEEK_SETTLE_MS) settleAt = 0;
     }
     posSeg = settleAt ? settleTarget : (float)vp;
-    if (d > 1.0) durationSeg = (float)d;
+    if (d > 1.0) { durationSeg = (float)d; intro_set_duration(d); }
     if (!resumeApplied && video_ready() && d>1.0) {
       resumeApplied=1;
       if(resumePct>0) video_fetch(d*resumePct/100.0);
@@ -2291,7 +2341,13 @@ void player_update(float dt, Uint32 now) {
   // The seek's spinner: in on the focus curve, OUT FASTER — once the picture
   // moves it has nothing left to say, and an exponential tail kept a faint arc
   // over the playing film for a few frames. Below 4% it is simply gone.
-  { int b = hasVideo && !player_loading() && video_buffering();
+  //
+  // NOT DURING THE LOADING LOGO'S OUTRO. The first frames are still buffering when
+  // the load ends, so the spinner sprang in for a few frames under the logo as it
+  // finished breathing and faded — a second "still working" sign on top of the one
+  // just saying it was done. A stall that outlasts the outro still shows it.
+  { int b = hasVideo && !player_loading() && video_buffering() &&
+            !(loadEndAt && now - loadEndAt < PLR_LOAD_OUTRO_MS);
     bufShown = anim_spring(bufShown, b ? 1.0f : 0.0f, dt,
                            b ? NV_SPRING_FOCUS : PLR_BUF_SPRING_OUT);
     if (!b && bufShown < 0.04f) bufShown = 0.0f; }
@@ -2680,7 +2736,7 @@ static void drawStats(float alpha) {
     labels[n] = "Source";
     snprintf(values[n], sizeof values[n], "%s%s",
              st && st->provider[0] ? st->provider : "--",
-             st ? (st->mp4 ? " \xc2\xb7 MP4" : " \xc2\xb7 HLS") : "");
+             st ? (st->mp4 ? " / MP4" : " / HLS") : "");
     n++; }
 
   labels[n] = "Resolution";
@@ -2703,7 +2759,7 @@ static void drawStats(float alpha) {
   // codec nothing here knows: the stream is as likely EAC3 or DTS. The track count
   // IS known, so that is what the row says.
   if (video_has_atmos())
-    snprintf(values[n], sizeof values[n], "Dolby Atmos \xc2\xb7 %d track%s",
+    snprintf(values[n], sizeof values[n], "Dolby Atmos / %d track%s",
              video_n_audio(), video_n_audio() == 1 ? "" : "s");
   else
     snprintf(values[n], sizeof values[n], "%d track%s",
@@ -2728,7 +2784,7 @@ static void drawStats(float alpha) {
     else if (!nk) snprintf(values[n], sizeof values[n], "%d track%s",
                             total, total == 1 ? "" : "s");
     else {
-      int off = snprintf(values[n], sizeof values[n], "%d \xc2\xb7 ", total);
+      int off = snprintf(values[n], sizeof values[n], "%d / ", total);
       for (k = 0; k < nk && off < (int)sizeof values[n] - 1; k++)
         off += snprintf(values[n] + off, sizeof values[n] - off, "%s%s %d%s",
                         k ? ", " : "", kinds[k], counts[k], bmp[k] ? "*" : "");
@@ -2905,7 +2961,7 @@ static void drawNextCard(const CatEp *next) {
   float pillW, colW, w, h, x, y, sx, sy, cx, by, a = entry;
   GfxRect panel;
 
-  snprintf(kick, sizeof kick, "UP NEXT \xc2\xb7 S%d E%d", next->season, next->episode);
+  snprintf(kick, sizeof kick, "UP NEXT / S%d E%d", next->season, next->episode);
   kickL = txt_line(TXT_NEXT_KICK, kick, 201, 202, 210, 255);
   // "Next episode in 9" while it counts, plain "Next episode" once it does not.
   // With autoplay on the pill is sized for "in 00" for the card's whole life: it
@@ -3225,7 +3281,7 @@ static void drawPauseOverlay(Uint32 now) {
       float lead = 0.0f, sep = 0.0f;
       if (drawn) {
         lead = (i == nLead) ? NV_HERO_META_GROUP : NV_HERO_META_SEP;
-        ld = txt_line(TXT_HERO_META, "\xe2\x80\xa2", dim, dim, dim, 255);
+        ld = txt_line(TXT_HERO_META, "/", dim, dim, dim, 255);
         sep = lead + (float)ld.w + NV_HERO_META_SEP;
       }
       if (cx + sep + (float)lt.w > limit) break;
@@ -3312,12 +3368,26 @@ static void drawPlayer(Uint32 now) {
   } else {
     const char *art = (c && c->backdrop[0]) ? c->backdrop : NULL;
     GLuint tex = art ? tex_get_hero(art) : 0;   // it fills the whole screen
-    if (tex) {
+    // FROM THE HOME the hero's own art is growing into this rect underneath, the
+    // same picture, so this copy only dissolves in over the last stretch: a gradient
+    // swap over an identical image, finished before the home stops drawing (0.98).
+    //
+    // FROM THE HOME it is player_draw_under's, beneath the home, for as long as the
+    // home draws; after that this draws the very same thing it ended on — the plain
+    // picture through GFX_DETAIL at strength 0, opaque — so the hand-over is not seen.
+    float aArt = fromHome ? (player_handing_off() ? 0.0f : 1.0f) : entry;
+    if (tex && fromHome) {
+      if (aArt > 0.0f) {
+        gfx_tex_aspect_current = tex_aspect(art);
+        gfx_rect(screen, tex, GFX_DETAIL, 0.0f, 1.0f, 0, 0.0f, 0, 0, 0, aArt);
+        gfx_tex_aspect_current = 0.0f;
+      }
+    } else if (tex) {
       gfx_tex_aspect_current = tex_aspect(art);
-      gfx_rect(screen, tex, GFX_CARD, 0, 0, 0, 0.0f, 0, 0, 0, entry);
+      gfx_rect(screen, tex, GFX_CARD, 0, 0, 0, 0.0f, 0, 0, 0, aArt);
       gfx_tex_aspect_current = 0.0f;
     } else {
-      gfx_color(screen, 0.0f, 0.04f, 0.04f, 0.05f, entry);
+      gfx_color(screen, 0.0f, 0.04f, 0.04f, 0.05f, aArt);
     }
   }
 
@@ -3369,15 +3439,26 @@ static void drawPlayer(Uint32 now) {
     // min(18.75vw, 360px) tall — 640 x 360 at 1080p. 520 x 160 was the ATV port's.
     float w = 640, h = 120, ar = 0.0f;
     if (c && c->logo[0]) {
-      // ON A HANDOFF, THE DETAIL'S TEXTURE. The page asked for this file with
-      // tex_get_exact at the width it drew it; asking for another width here while
-      // both screens draw would re-decode the PNG every frame (see the logo note in
-      // detail.c). The same request is a cache hit, and 810 -> 520 is a downscale.
-      logo = (fromDetail && flyFrom.w > 0.0f) ? tex_get_exact(c->logo, flyFrom.w)
-                                              : tex_get_width(c->logo, 640);
       ar = tex_aspect(c->logo);
       h = ar > 0 ? w / ar : 120;
       if (h > 360) { h = 360; w = h * ar; }
+      // WHILE THE PAGE STILL DRAWS, THE DETAIL'S TEXTURE. The page asked for this
+      // file with tex_get_exact at the width it drew it; asking for another width
+      // while both screens draw would re-decode the PNG every frame (see the logo
+      // note in detail.c). The same request is a cache hit.
+      //
+      // ONCE IT HAS LANDED, OUR OWN SIZE: the breath's PEAK width, so the pulse only
+      // ever shrinks it by up to 4%. Keeping the page's copy for good drew a wide
+      // wordmark decoded at 1000 into 640: an exact texture has no mipmap, so plain
+      // bilinear skipped a third of the texels, and as the scale crept the skipped
+      // ones changed — the letters shimmered and the breath read as a stutter. The
+      // other path, tex_get_width's mipmapped copy, had its own version: a tall logo
+      // sat near LINEAR_MIPMAP_NEAREST's 1.414 snap and the breath crossed it. The
+      // switch is one re-decode, the old texture drawing until it lands.
+      logo = player_handing_off() && flyFrom.w > 0.0f
+               ? (flyTexW > 0.0f ? tex_get_width(c->logo, flyTexW)
+                                 : tex_get_exact(c->logo, flyFrom.w))
+               : tex_get_exact(c->logo, w * 1.04f);
     }
     if (logo) {
       // Centred on the screen's middle, lifted a little: the transport occupies the
@@ -3997,7 +4078,7 @@ static void drawPlayer(Uint32 now) {
         float cy, x;
         if (ag <= 0.004f) continue;
         lr = txt_line(TXT_PLR_PG_CAT, parental_label(i), 255, 255, 255, 255);
-        ls = txt_line(TXT_PG_SEV, "\xc2\xb7", 255, 255, 255, 255);
+        ls = txt_line(TXT_PG_SEV, "/", 255, 255, 255, 255);
         lg = txt_line(TXT_PG_SEV, parental_severity(i), 255, 255, 255, 255);
         cy = yl + (lin - lr.h) * 0.5f;
         x  = xt - dx;

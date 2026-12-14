@@ -121,6 +121,18 @@ static unsigned long child(const unsigned char *p, long long n, long long o,
 #define ID_SEEKPOS     0x53ACUL
 #define ID_INFO        0x1549A966UL
 #define ID_TSSCALE     0x2AD7B1UL
+#define ID_DURATION    0x4489UL
+#define ID_CHAPTERS    0x1043A770UL
+#define ID_EDITION     0x45B9UL
+#define ID_EDDEFAULT   0x45DBUL
+#define ID_EDHIDDEN    0x45BDUL
+#define ID_CHAPATOM    0xB6UL
+#define ID_CHAPSTART   0x91UL
+#define ID_CHAPEND     0x92UL
+#define ID_CHAPHIDDEN  0x98UL
+#define ID_CHAPENABLED 0x4598UL
+#define ID_CHAPDISPLAY 0x80UL
+#define ID_CHAPSTRING  0x85UL
 #define ID_CLUSTER     0x1F43B675UL
 #define ID_TRACKS      0x1654AE6BUL
 #define ID_TRACKENTRY  0xAEUL
@@ -247,11 +259,80 @@ static long long readSeekHead(const unsigned char *p, long long n) {
   return -1;
 }
 
+// An EBML float: 4 or 8 bytes, big-endian IEEE 754. 0 for any other size.
+static double readFloat(const unsigned char *p, long long n) {
+  unsigned long long v = readUint(p, n);
+  if (n == 4) { unsigned u = (unsigned)v; float f; memcpy(&f, &u, 4); return f; }
+  if (n == 8) { double d; memcpy(&d, &v, 8); return d; }
+  return 0;
+}
+
+// The top-level atoms of one edition. ChapterTimeStart/End are in NANOSECONDS,
+// whatever the TimestampScale. Nested atoms (sub-chapters) are not read: a skip
+// marker is a whole chapter.
+static int readEdition(const unsigned char *p, long long n, MkvChapter *out, int max) {
+  long long o = 0, at, size;
+  unsigned long id;
+  int k = 0;
+  while (o < n && k < max && (id = child(p, n, o, &at, &size))) {
+    if (id == ID_CHAPATOM) {
+      long long q = 0, fat, fsize;
+      unsigned long fid;
+      MkvChapter c;
+      int hidden = 0, enabled = 1, gotStart = 0;
+      memset(&c, 0, sizeof c);
+      c.end = -1;
+      while (q < size && (fid = child(p + at, size, q, &fat, &fsize))) {
+        const unsigned char *v = p + at + fat;
+        if (fid == ID_CHAPSTART) { c.start = (double)readUint(v, fsize) / 1e9; gotStart = 1; }
+        else if (fid == ID_CHAPEND) c.end = (double)readUint(v, fsize) / 1e9;
+        else if (fid == ID_CHAPHIDDEN) hidden = readUint(v, fsize) != 0;
+        else if (fid == ID_CHAPENABLED) enabled = readUint(v, fsize) != 0;
+        else if (fid == ID_CHAPDISPLAY && !c.title[0]) {
+          long long r = 0, dat, dsize;
+          unsigned long did;
+          while (r < fsize && (did = child(v, fsize, r, &dat, &dsize))) {
+            if (did == ID_CHAPSTRING) { readText(v + dat, dsize, c.title, sizeof c.title); break; }
+            r = dat + dsize;
+          }
+        }
+        q = fat + fsize;
+      }
+      if (gotStart && !hidden && enabled) out[k++] = c;
+    }
+    o = at + size;
+  }
+  return k;
+}
+
+// The default edition's chapters, or the first visible edition's.
+static int readChapters(const unsigned char *p, long long n, MkvChapter *out, int max) {
+  long long o = 0, at, size, chosenAt = -1, chosenSize = 0;
+  unsigned long id;
+  while (o < n && (id = child(p, n, o, &at, &size))) {
+    if (id == ID_EDITION) {
+      long long q = 0, fat, fsize;
+      unsigned long fid;
+      int isDefault = 0, hidden = 0;
+      while (q < size && (fid = child(p + at, size, q, &fat, &fsize))) {
+        if (fid == ID_EDDEFAULT) isDefault = readUint(p + at + fat, fsize) != 0;
+        else if (fid == ID_EDHIDDEN) hidden = readUint(p + at + fat, fsize) != 0;
+        q = fat + fsize;
+      }
+      if (!hidden && (chosenAt < 0 || isDefault)) { chosenAt = at; chosenSize = size; }
+      if (isDefault && !hidden) break;
+    }
+    o = at + size;
+  }
+  return chosenAt < 0 ? 0 : readEdition(p + chosenAt, chosenSize, out, max);
+}
+
 // Walks the tree as far as the first Cluster. Descends into Segment (which is a
 // giant container) and SKIPS the rest — without the skip the search would sweep
 // byte by byte and match any coincidence inside the video data.
 int mkv_head_parse(const unsigned char *p, long n, MkvHead *h) {
   long long o = 0, segment = -1, cuesRel = -1;
+  double rawDuration = 0;
   memset(h, 0, sizeof *h);
   h->cuesAt = -1;
   h->segmentAt = -1;
@@ -287,14 +368,18 @@ int mkv_head_parse(const unsigned char *p, long n, MkvHead *h) {
         if (fid == ID_TSSCALE) {
           unsigned long long v = readUint(p + at + fat, fsize);
           if (v) h->scale = v;
-        }
+        } else if (fid == ID_DURATION) rawDuration = readFloat(p + at + fat, fsize);
         q = fat + fsize;
       }
     }
+    else if (id == ID_CHAPTERS && !h->nChapters)
+      h->nChapters = readChapters(p + at, size, h->chapters, MKV_MAX_CHAPTERS);
     else if (id == ID_CUES && h->cuesAt < 0) h->cuesAt = o;   // indexed up front
     o = at + size;
   }
   if (h->cuesAt < 0 && cuesRel >= 0 && segment >= 0) h->cuesAt = segment + cuesRel;
+  // Duration is in ticks, and Info may name the scale after it.
+  if (rawDuration > 0) h->duration = rawDuration * (double)h->scale / 1e9;
   return h->nTracks;
 }
 

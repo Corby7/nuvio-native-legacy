@@ -18,6 +18,7 @@ void plane_window(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh
   (void)ow; (void)oh;
 }
 void plane_pump(void) {}
+void plane_surface_size(int w, int h) { (void)w; (void)h; }
 void plane_forget(void) {}
 void plane_stop(void) {}
 #else
@@ -105,6 +106,9 @@ static int lastDx, lastDy, lastDw, lastDh;
 // Whether the last request was a crop. Going back to the whole frame after one
 // clears the crop explicitly before the plain window goes out.
 static int lastCropped;
+
+// The surface's real size; the layout is 1920x1080. See plane_surface_size.
+static int surfW = 1920, surfH = 1080;
 
 // ---------------------------------------------------------------- listeners
 
@@ -295,6 +299,13 @@ void plane_window(int sx, int sy, int sw, int sh,
   // A degenerate region is not a smaller picture, it is an undefined one. The
   // ACB path had the same guard for the same reason.
   if (sw < 2 || sh < 2 || dw < 1 || dh < 1) return;
+  // Layout coordinates to surface pixels. Edges are scaled, not the size, so
+  // two rectangles that touch in the layout still touch on the surface.
+  if (surfW != 1920 || surfH != 1080) {
+    int x0 = dx * surfW / 1920, y0 = dy * surfH / 1080;
+    int x1 = (dx + dw) * surfW / 1920, y1 = (dy + dh) * surfH / 1080;
+    dx = x0; dy = y0; dw = x1 - x0; dh = y1 - y0;
+  }
   if (sx == lastSx && sy == lastSy && sw == lastSw && sh == lastSh &&
       dx == lastDx && dy == lastDy && dw == lastDw && dh == lastDh) return;
   // Without the frame's size a crop has nothing to be a piece of.
@@ -336,6 +347,16 @@ void plane_window(int sx, int sy, int sw, int sh,
 }
 
 void plane_forget(void) { lastSw = -1; }
+
+void plane_surface_size(int w, int h) {
+  if (w < 1 || h < 1) return;
+  if (w == surfW && h == surfH) return;
+  surfW = w; surfH = h;
+  lastSw = -1;   // whatever went out before was in the old scale
+  printf("[plane] surface %dx%d: destinations scale by %.2f x %.2f\n",
+         w, h, w / 1920.0, h / 1080.0);
+  fflush(stdout);
+}
 
 void plane_stop(void) {
   if (exported) {

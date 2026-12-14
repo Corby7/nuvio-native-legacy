@@ -704,7 +704,7 @@ void ctx_draw(Uint32 now) {
         TxtLine t = txt_line(TXT_HERO_META, pieces[i],
                              on ? 236 : 150, on ? 238 : 154, on ? 242 : 162, 255);
         if (i > 0) {
-          TxtLine dot = txt_line(TXT_HERO_META, "\xc2\xb7", 96, 100, 108, 255);
+          TxtLine dot = txt_line(TXT_HERO_META, "/", 96, 100, 108, 255);
           mx += 14.0f;
           txt_draw_alpha(dot, mx, my, ma);
           mx += (float)dot.w + 14.0f;

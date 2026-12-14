@@ -56,6 +56,22 @@ typedef struct {
   char label[192];                   // tie-break and log
   int  height;
   long long whenS;                   // time(NULL) of the pick
+  // THE VERSION, on a title that has more than one: "SUPERFAN", "STANDARD" for
+  // the broadcast/theatrical cut, "" for no choice made. It is kept apart from
+  // the source: a version can be chosen on its own (the sheet's chips), and a
+  // source picked later on a title with one version leaves it as it was.
+  char edition[20];
+  long long editionWhenS;            // when `edition` was chosen
+  // THE CUT THE LAST EPISODE WAS PLAYED IN, and which episode. A resume point
+  // is a time in ONE cut: 18:00 in the Extended Pilot is another scene in the
+  // broadcast one. So Resume of that episode plays the cut it was saved in,
+  // unless a version was chosen after it (editionWhenS > playedWhenS).
+  char played[20];
+  int  playedSeason, playedEpisode;
+  long long playedWhenS;
+  // The version the hero's pill last showed for this title, so the pill can be
+  // drawn before the sources answer on the next visit.
+  char seen[20];
 } SourcePref;
 
 // Stores the pick and WRITES the file. `id` may carry an episode; it is cut
@@ -75,6 +91,28 @@ int sourcepref_has(const char *id);
 // The audio signature of a source: the marks found, sorted, joined by "+".
 // Empty when the source declares nothing. Exposed for the tests.
 void sourcepref_audio(const Stream *s, char *dst, unsigned size);
+
+// The version chosen for this title on its own, from the sheet's chips: "" for
+// All (forgets it), "STANDARD", or a cut's word. Keeps any source remembered.
+int sourcepref_store_edition(const char *id, const char *word);
+// The version remembered for this title, "" when none.
+const char *sourcepref_edition(const char *id);
+// The version to play episode `season`x`episode` in (0,0 for a film): the cut
+// its resume point was saved in when that is the episode last played and no
+// version was chosen since, else the title's version. "" for no preference.
+// This is what goes to stream_want_edition before a walk.
+const char *sourcepref_edition_for(const char *id, int season, int episode);
+// Only the resume point's cut: the one episode `season`x`episode` was last
+// played in, or "" when it is not the episode last played.
+const char *sourcepref_played_cut(const char *id, int season, int episode);
+// sourcepref_pick, with the cut decided by the caller (sourcepref_edition_for).
+int sourcepref_pick_as(const char *id, const char *cut);
+// A source of a title with versions started playing: remember its cut ("STANDARD"
+// for none) for that episode's resume point.
+void sourcepref_played(const char *id, int season, int episode, const char *cut);
+// The pill's last label for this title ("" if never shown), and storing it.
+const char *sourcepref_seen(const char *id);
+void sourcepref_store_seen(const char *id, const char *word);
 
 // Sign-out: deletes every profile's file.
 void sourcepref_forget(void);

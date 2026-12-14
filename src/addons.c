@@ -763,17 +763,16 @@ static int gather(const char *id, const char *kind, Stream **out) {
 static Round live;
 static Uint32 liveAt;
 
-// The rows of every addon that has answered, into the list in ADDON ORDER: an
-// addon that lands late goes in at its own place, not at the end, so the final
-// list is the one the old all-at-once merge built and the automatic pick among
-// the same rows is unchanged. UI thread.
+// The rows of every addon that has answered, into the list. The list sorts them
+// by quality (streams.c, "BEST FIRST"); the addon's index goes along so a tie in
+// the automatic pick still falls to the earlier addon, as the all-at-once merge
+// had it. UI thread.
 static void livePublish(void) {
-  int q, at = 0;
+  int q;
   for (q = 0; live.buckets && q < live.nBuckets; q++) {
     BucketSource *b = &live.buckets[q];
     if (b->shown < 0 && atomic_load_explicit(&b->done, memory_order_acquire))
-      b->shown = b->n > 0 ? stream_insert(at, b->found, b->n) : 0;
-    if (b->shown > 0) at += b->shown;
+      b->shown = b->n > 0 ? stream_insert(q, b->found, b->n) : 0;
   }
 }
 

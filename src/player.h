@@ -80,6 +80,13 @@ void player_shutdown(void);
 // rising out of black, and the title's logo flies from `from` (the rect the detail
 // last drew it at; w <= 0 when it had none) to the loading screen's centre.
 void player_open_from_detail(GfxRect from);
+// The same entrance out of the HOME (Continue watching straight into play): the hero's
+// art grows to full screen on the entry and its logo flies from `from`; `texW` is the
+// width the home asked tex_get_width for that logo at, `hero` the art's resting rect.
+void player_open_from_home(GfxRect from, float texW, GfxRect hero);
+void player_draw_under(void);         // the art under the home, during that entrance
+float player_home_progress(void);      // 0..1 for home_draw, 0 when not handing off
+int   player_home_logo_in_flight(void);  // the home hides its hero logo while 1
 // 1 while that entrance is still running and the page underneath still shows through
 // it — the router keeps drawing the detail for exactly that long.
 int  player_handing_off(void);

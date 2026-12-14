@@ -949,12 +949,12 @@ static void *run(void *u) {
   { char lists[64] = "";
     // Unknown (-1) when Trakt is the source: see pullSoRead.
     if (cWatched >= 0 && cLib >= 0)
-      snprintf(lists, sizeof lists, " · %d watched · %d in list", cWatched, cLib);
+      snprintf(lists, sizeof lists, " / %d watched / %d in list", cWatched, cLib);
     snprintf(summary, sizeof summary,
-             "%d addons · %d progress%s · %d collections%s",
+             "%d addons / %d progress%s / %d collections%s",
              nAddonsRemote, nProgressRemote, lists,
              cCollections < 0 ? 0 : cCollections,
-             hasTraktRemote ? " · Trakt" : ""); }
+             hasTraktRemote ? " / Trakt" : ""); }
   state = SYNC_READY;
   threadReady = 1;
   return NULL;

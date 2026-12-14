@@ -4,6 +4,7 @@
 #include <SDL2/SDL.h>
 #include "mark.h"
 #include "mkv.h"
+#include "intro.h"
 #include "js.h"
 #include "data.h"
 #include "failures.h"
@@ -75,7 +76,7 @@ static void applyStyle(void);
 
 // Defined further down (alongside urlCurrent, which is what the thread consumes);
 // declared here because the sourceInfo parse, well above, is what starts the thread.
-static char  urlCurrent[1024];   // the current playback's URL
+static char  urlCurrent[NV_URL_MAX];   // the current playback's URL
 // Recovery from a destroyed pipeline: asked for by luna's response thread and
 // carried out on the main thread (video_pump), because reloading from inside the
 // event handler re-enters the very path that has just failed.
@@ -622,7 +623,7 @@ static int onEvent(LSHandle *h, LSMessage *m, void *u) {
       if (a2 > 0) video_choose_audio(a2);
     }
     if (subUrlOnLoad[0]) {
-      char u[1024];
+      char u[NV_URL_MAX];
       snprintf(u, sizeof u, "%s", subUrlOnLoad);
       subUrlOnLoad[0] = 0; subOnLoad = -1;
       video_subtitle_external(u);
@@ -990,7 +991,7 @@ int video_start(void) {
 // never hand one title's header to the next.
 static pthread_mutex_t headLock = PTHREAD_MUTEX_INITIALIZER;
 static MkvHead headShared;
-static char headUrl[1024];
+static char headUrl[NV_URL_MAX];
 static int headReady;
 
 static void headPublish(const char *url, const MkvHead *h) {
@@ -1027,7 +1028,10 @@ int video_mkv_head(MkvHead *copy, char *url, unsigned urlSize) {
 // the pipeline, which draws it well and costs no requests.
 static int drawnByApp(const VideoTrack *f) {
   if (!f || !f->own) return 0;
-  return f->pipe < 0 || strstr(f->codec, "ASS") || strstr(f->codec, "SSA");
+  // PGS too, even when the pipeline lists the track: it lists them badly (one of
+  // a remux's dozen, under the wrong language), so its entry may not be this one.
+  return f->pipe < 0 || strstr(f->codec, "ASS") || strstr(f->codec, "SSA") ||
+         strstr(f->codec, "PGS");
 }
 
 // THE SUBTITLE LIST, from the pipeline's and — once it is in — the file's.
@@ -1044,7 +1048,7 @@ static int drawnByApp(const VideoTrack *f) {
 // pipeline offered disappears.
 static void buildSubtitles(void) {
   MkvHead h;
-  char u[1024], line[1400];
+  char u[NV_URL_MAX], line[1400];
   VideoTrack rows[NV_TRACK_MAX], old;
   int subs[MKV_MAX_TRACKS], pipeOf[MKV_MAX_TRACKS], used[NV_TRACK_MAX];
   int n = 0, nh = 0, i, k, had = subCurrent >= 0 && subCurrent < nSub, cur = -1, active;
@@ -1141,7 +1145,7 @@ static void buildSubtitles(void) {
 static void *readMkv(void *arg) {
   static MkvHead head;
   MkvTrack *fx = head.tracks;
-  char url[1024];
+  char url[NV_URL_MAX];
   int n, j;
   (void)arg;
 
@@ -1176,6 +1180,8 @@ static void *readMkv(void *arg) {
   // (buildSubtitles, from video_pump): it replaces rows and moves the current
   // index, which the sheet and the automatic choice read every frame there.
   headPublish(url, &head);
+  // The file's own chapters become the skip markers that beat any database.
+  if (!strcmp(url, urlCurrent)) intro_file_chapters(head.chapters, head.nChapters, head.duration);
   headFresh = 1;
   threadMkvAlive = 0;
   return NULL;
@@ -1193,6 +1199,7 @@ static int playInternal(const char *url, int comDV);
 static void pushWindow(void);
 
 int video_play(const char *url) {
+  intro_file_chapters(NULL, 0, 0);   // the last file's chapters are not this one's
   dvInset = 0;
   netReconnect = netRetries = 0;
   stallCount = stalled = netRetrying = 0;
@@ -1294,7 +1301,8 @@ void video_pump(void) {
 }
 
 static int playInternal(const char *url, int comDV) {
-  char load[2048];
+  // The address plus the payload around it; see NV_URL_MAX.
+  char load[NV_URL_MAX + 1024];
   unsigned mySession;
   if (!on && !video_start()) return 0;
   video_stop();
@@ -1399,13 +1407,19 @@ static int playInternal(const char *url, int comDV) {
     fflush(stdout);
     return 0;
   }
-  snprintf(load, sizeof load,
+  if (snprintf(load, sizeof load,
       "{\"payload\":{\"option\":{\"useSeekableRanges\":true,"
       "\"appId\":\"" NV_APP_ID "\","
       "%s"
       "\"bufferControl\":{\"userBufferCtrl\":false},"
       "\"windowId\":\"%s\"}},"
-      "\"uri\":\"%s\",\"type\":\"media\"}", dolby, plane_window_id(), url);
+      "\"uri\":\"%s\",\"type\":\"media\"}", dolby, plane_window_id(), url) >= (int)sizeof load) {
+    // A cut request is broken JSON, which the pipeline refuses as an unknown
+    // method: say what really happened instead.
+    printf("[video] address too long to load (%u characters)\n", (unsigned)strlen(url));
+    fflush(stdout);
+    return 0;
+  }
   printf("[video] URL: %s (window '%s')\n", url, plane_window_id()); fflush(stdout);
   msOfLoad = nowMs();
   callCtx("load", load, onLoad, (void *)(uintptr_t)mySession);
@@ -1621,7 +1635,7 @@ void video_choose_subtitle(int i) {
     return;
   }
   { MkvHead h;
-    char u[1024];
+    char u[NV_URL_MAX];
     const VideoTrack *f = video_subtitle(i);
     if (!f) return;
     if (drawnByApp(f) && video_mkv_head(&h, u, sizeof u)) {

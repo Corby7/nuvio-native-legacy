@@ -403,7 +403,7 @@ static void rowDraw(const CatEp *ep, float cx, float y, float h, int sel, int ne
   // "EP4 · What the River Keeps" — the season is on the pill already.
   { const char *nm = ep->name;
     if (cat_ep_unaired(ep) && (!nm[0] || !strcasecmp(nm, "TBD"))) nm = "TBA";
-    snprintf(line, sizeof line, "EP%d%s%s", ep->episode, nm[0] ? " \xc2\xb7 " : "", nm); }
+    snprintf(line, sizeof line, "EP%d%s%s", ep->episode, nm[0] ? " / " : "", nm); }
   txt_draw_alpha(txt_line_trim(TXT_TRK_VALUE, line, ink, ink, ink, 255, right - tx), tx, bt, a);
 
   // The detail line, in the sources sheet's meta type and spacing: the runtime

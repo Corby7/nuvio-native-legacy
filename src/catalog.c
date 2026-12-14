@@ -11,6 +11,10 @@
 
 // Allocated as it arrives, not sized by a guessed number.
 static CatItem *items;
+// Goes up whenever items can have MOVED — a row inserted, grown, dropped or the
+// whole set replaced. Appending at the end moves nothing and does not count.
+static int revision;
+int cat_revision(void) { return revision; }
 static CatRow filters[CAT_FILTER_MAX];
 static int nFilters;
 static int nAllocated;
@@ -992,6 +996,7 @@ int cat_row_grow(int r, const CatItem *v, int count) {
   free(garbage);
   garbage = items;
   items = new;
+  revision++;   // indices moved: see cat_revision
   nAllocated = newN;
   n = newN;
   filters[r].n += count;
@@ -1029,6 +1034,7 @@ int cat_row_drop(int r, const char *imdb) {
   free(garbage);
   garbage = items;
   items = new;
+  revision++;   // indices moved: see cat_revision
   nAllocated = newN;
   n = newN;
   filters[r].n -= gone;
@@ -1072,6 +1078,7 @@ int cat_row_replace(const CatRow *row, const CatItem *v, int count) {
   free(garbage);
   garbage = items;
   items = new;
+  revision++;   // indices moved: see cat_revision
   nAllocated = newN;
   n = newN;
   shift = count - old;
@@ -1191,6 +1198,7 @@ void cat_set_all(const CatItem *list, int count,
     free(garbage);
     garbage = items;
     items = new;
+    revision++;   // indices moved: see cat_revision
     nAllocated = newN;
     n = newN;
     if (newFilters && nNew > 0) {

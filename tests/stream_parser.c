@@ -24,6 +24,22 @@ static Stream one(const char *name, const char *description, const char *url) {
 }
 
 int main(void) {
+  // THE CUT, read only off what the release says.
+  { Stream e;
+    e = one("Torrentio\\n1080p", "The.Office.US.S02E01.Superfan.Episodes.1080p.WEB-DL", "https://x.invalid/1");
+    assert(!strcmp(e.edition, "SUPERFAN"));
+    e = one("AIOStreams", "Movie (2001) Director\u2019s Cut 2160p", "https://x.invalid/2");
+    assert(!strcmp(e.edition, "DIRECTOR'S CUT"));
+    e = one("AIOStreams", "Movie.2001.Extended.Directors.Cut.1080p", "https://x.invalid/3");
+    assert(!strcmp(e.edition, "DIRECTOR'S CUT"));
+    e = one("Torrentio", "Movie.2001.EXTENDED.1080p.BluRay", "https://x.invalid/4");
+    assert(!strcmp(e.edition, "EXTENDED"));
+    e = one("Torrentio", "Show.S01E01.1080p.WEB-DL.DDP5.1", "https://x.invalid/5");
+    assert(!e.edition[0]);
+    // Whole words: "extendedremix" or "uncutting" is not a cut.
+    e = one("Torrentio", "Uncutting.Room.S01E01.1080p", "https://x.invalid/6");
+    assert(!e.edition[0]);
+    printf("ok  edition: superfan, director's cut (both apostrophes), extended, none\n"); }
   char json[32000];size_t n=0;
   n+=snprintf(json+n,sizeof json-n,"{\"streams\":[");
   for(int i=0;i<100;i++) n+=snprintf(json+n,sizeof json-n,
@@ -184,6 +200,56 @@ int main(void) {
     assert(!strcmp(v[0].file, "The.Dark.Knight.2008.REMUX-FraMeSToR.mkv"));
     assert(!v[1].videoHash[0] && v[1].videoSize == 0);
     free(v); }
+
+  // --- THE RESOLUTION, in the spellings that used to leave the row without one.
+  assert(stream_height_of("MediaFusion FHD") == 1080);
+  assert(stream_height_of("Full HD") == 1080);
+  assert(stream_height_of("Comet HD WEB") == 720);
+  assert(stream_height_of("1920x800") == 1080);
+  assert(stream_height_of("Show.S01E01.1080p.WEB") == 1080);
+  // ...and the digits that are not one: a size, and the HD of DTS-HD.
+  assert(stream_height_of("Comet 1720 MB") == 0);
+  assert(stream_height_of("Film DTS-HD MA 5.1") == 0);
+  assert(stream_height_of("Film DTS HD MA") == 0);
+  // bingeGroup, when the name says nothing.
+  { Stream *v = NULL;
+    int c = stream_parse("{\"streams\":[{\"url\":\"https://e.invalid/1\",\"name\":\"Torrentio\","
+                         "\"description\":\"Film 2024\",\"behaviorHints\":{\"bingeGroup\":"
+                         "\"torrentio|1080p|BluRay\"}}]}", "Torrentio", &v);
+    assert(c == 1 && v[0].height == 1080 && !strcmp(v[0].res, "1080p"));
+    free(v); }
+  // Audio glued to its channels, and a bare WEB.
+  { Stream s = one("[RD+] Torrentio", "Film.2024.1080p.WEBRip.x264.AAC5.1-GRP", "https://e.invalid/h");
+    assert(!strcmp(s.audio, "AAC 5.1")); }
+  { Stream s = one("[RD+] Torrentio", "Show.S01E01.1080p.WEB.H264-GRP", "https://e.invalid/i");
+    assert(!strcmp(s.source, "WEB-DL")); }
+
+  // --- THE QUALITY WORD. Resolution and range count: a 4K Dolby Vision WEB-DL is
+  // BEST beside a 1080p remux, not a step under it.
+  { Stream s = one("[RD+] Torrentio", "Film.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-GRP \\n18.5 GB",
+                   "https://e.invalid/j");
+    stream_rank(&s, 7200);
+    assert(s.tier == 3); }
+  // A 4K HDR WEB-DL is GOOD, not FAIR beside a 1080p WEB-DL.
+  { Stream s = one("[RD+] Torrentio", "Film.2024.2160p.AMZN.WEB-DL.DDP5.1.HDR.H.265-GRP \\n14.2 GB",
+                   "https://e.invalid/k");
+    stream_rank(&s, 7200);
+    assert(s.tier == 2); }
+  // Nothing known is UNRATED, whatever its size.
+  { Stream s = one("[RD+] AIOStreams", "Film 2024 \\n8.2 GB", "https://e.invalid/l");
+    stream_rank(&s, 7200);
+    assert(s.tier == -1); }
+  // A season pack's size over one episode is no bitrate at all.
+  { Stream s = one("[RD+] Torrentio", "Show.S01.1080p.BluRay.x264-GRP \\n40 GB", "https://e.invalid/m");
+    stream_rank(&s, 2700);
+    assert(s.mbps == 0); }
+  // The file's own length wins over the title's runtime once it is known.
+  { Stream s = one("Torrentio", "Film.2024.1080p.BluRay.x264-GRP \\n\xF0\x9F\x92\xBE 8 GB",
+                   "https://e.invalid/n");
+    stream_rank(&s, 100 * 60);
+    s.durS = 120 * 60;
+    stream_rank(&s, 100 * 60);
+    assert(s.mbps > 9.0f && s.mbps < 9.2f); }
 
   puts("PASS ASan/UBSan: parser in isolation, 100 sources, tokens, service, cache state and the tier.");
 }

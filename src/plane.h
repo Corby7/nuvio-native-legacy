@@ -82,6 +82,14 @@ void plane_window(int sx, int sy, int sw, int sh,
 // says so, loudly, once.
 void plane_pump(void);
 
+// The surface's REAL size in pixels (the GL drawable). The destination that
+// plane_window takes is in 1920x1080 layout coordinates, but the compositor
+// reads a wl_region on the exported surface in SURFACE pixels: on a 3840x2160
+// surface (UI resolution 4K on the C3) an unscaled 1920x1080 destination is the
+// top-left QUARTER of the screen. Call once the drawable is known; until then
+// the scale is 1, which is right for a 1080p surface.
+void plane_surface_size(int w, int h);
+
 // Forgets the last rectangle applied, so the next plane_window sends its
 // request even if it asks for the same numbers. Used when something suggests
 // the compositor may no longer be holding the region the app thinks it set.

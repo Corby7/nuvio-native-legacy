@@ -36,6 +36,16 @@
 #define NV_VIDEO_H
 #include "mkv.h"
 
+// THE LONGEST STREAM ADDRESS a playback carries, terminator included: the same
+// room app.c's source hand-off and streams.h give it. Add-ons that put their
+// whole configuration in the path (MediaFusion, Comet, AIOStreams) send
+// addresses of several KB. MEASURED: the load request used to be built in 2 KB,
+// so an address past ~1750 characters cut its JSON in half, and the pipeline
+// refused it with "Method \"load\" for category \"/\" was not handled"; and
+// everything keeping the address in 1 KB (reconnect, the MKV header read,
+// embedded subtitles, AutoSync) worked on a truncated one.
+#define NV_URL_MAX 4200
+
 // Registers on the bus and brings up the event loop. 1 on success.
 // Failing here is not fatal: the app carries on without video.
 int  video_start(void);

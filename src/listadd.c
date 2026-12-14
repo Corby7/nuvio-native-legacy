@@ -413,18 +413,18 @@ static void drawContext(void) {
              ? "MDBList needs an mdbList API key on your Nuvio account"
              : "This build has no Trakt client id");
   } else if (st == TLB_LOADING || st == TLB_IDLE)
-    snprintf(line, sizeof line, "%s  \xc2\xb7  %s", tl_source_name(src),
+    snprintf(line, sizeof line, "%s  /  %s", tl_source_name(src),
              query[0] ? "Searching\xe2\x80\xa6" : "Loading\xe2\x80\xa6");
   else if (st == TLB_FAILED) {
     warn = 1;
     snprintf(line, sizeof line, "Couldn't reach %s", tl_source_name(src));
   } else if (!results())
-    snprintf(line, sizeof line, "%s  \xc2\xb7  Nothing found", tl_source_name(src));
+    snprintf(line, sizeof line, "%s  /  Nothing found", tl_source_name(src));
   else if (tl_browse_query()[0])
-    snprintf(line, sizeof line, "%s  \xc2\xb7  %d %s", tl_source_name(src), results(),
+    snprintf(line, sizeof line, "%s  /  %d %s", tl_source_name(src), results(),
              results() == 1 ? "result" : "results");
   else
-    snprintf(line, sizeof line, "%s  \xc2\xb7  %s", tl_source_name(src),
+    snprintf(line, sizeof line, "%s  /  %s", tl_source_name(src),
              src == TL_MDB ? "Top lists" : "Popular lists");
   { int r = warn ? 236 : 128, g = warn ? 170 : 128, bl = warn ? 140 : 128;
     w = txt_tracking(TXT_SRCH_NAME, line, r, g, bl, -1.0f, 0.0f, 0.0f, 4.0f);
@@ -496,10 +496,10 @@ static void drawRowHead(int i, const TlList *l, float y) {
   txt_draw(tl, x, y + (HEAD_H - tl.h) * 0.5f);
   { size_t w = 0;
     meta[0] = 0;
-    if (l->user[0]) w += (size_t)snprintf(meta + w, sizeof meta - w, "by %s  \xc2\xb7  ", l->user);
+    if (l->user[0]) w += (size_t)snprintf(meta + w, sizeof meta - w, "by %s  /  ", l->user);
     w += (size_t)snprintf(meta + w, sizeof meta - w, l->items == 1 ? "%d title" : "%d titles", l->items);
     if (l->likes > 0 && w < sizeof meta)
-      snprintf(meta + w, sizeof meta - w, "  \xc2\xb7  %d likes", l->likes); }
+      snprintf(meta + w, sizeof meta - w, "  /  %d likes", l->likes); }
   tm = txt_line_trim(TXT_HERO_META, meta, 160, 165, 176, 255, right - cw - 40 - x - tl.w - 22);
   txt_draw(tm, x + tl.w + 22, y + (HEAD_H - tm.h) * 0.5f);
 }

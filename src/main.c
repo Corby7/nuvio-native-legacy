@@ -297,7 +297,7 @@ static int capW = (int)NV_SCREEN_W, capH = (int)NV_SCREEN_H;
 // — and the video cannot be checked by screenshot, because it lives in another plane.
 static void videoIfRequested(void) {
   static time_t blocked;
-  char url[1024];
+  char url[NV_URL_MAX];
   FILE *f;
   if (!requestNew(devPath("nuvio-video"), &blocked)) return;
   f = fopen(devPath("nuvio-video"), "r");
@@ -775,6 +775,7 @@ int main(int argc, char **argv) {
   printf("window=%dx%d drawable=%dx%d\n", jw, jh, dw, dh);
 #ifndef __APPLE__
   settings_ui_running_height(dh);
+  plane_surface_size(dw, dh);
 #endif
   // Asking for SDL_GL_ALPHA_SIZE does not guarantee getting it: EGL picks the
   // closest config and may hand over 0 bits of alpha silently. With 0 here, the

@@ -5,6 +5,7 @@
 //   bash tests/debrid_sources.sh
 #include "debrid.h"
 #include "sourcepref.h"
+#include <unistd.h>
 #include "streams.h"
 #include <assert.h>
 #include <stdio.h>
@@ -71,6 +72,16 @@ static Stream list[8];
 static int nList;
 int stream_n(void) { return nList; }
 const Stream *stream_item(int i) { return i >= 0 && i < nList ? &list[i] : NULL; }
+// streams.c's count of different cuts, the standard one included.
+int stream_versions(void) {
+  int i, j, k = 0, std = 0;
+  for (i = 0; i < nList; i++) {
+    if (!list[i].edition[0]) { std = 1; continue; }
+    for (j = 0; j < i; j++) if (!strcmp(list[j].edition, list[i].edition)) break;
+    if (j == i) k++;
+  }
+  return k + std;
+}
 
 static Stream row(const char *provider, const char *label, const char *desc,
                   const char *binge, int height) {
@@ -230,6 +241,57 @@ int main(void) {
   assert(sourcepref_pick("tt1") == -1);
   assert(!sourcepref_has("tt1"));
   printf("ok  source memory: bingeGroup, audio, profiles, sign-out\n");
+
+  // ---- the version (the cut) ----
+  // A pick from a list with two cuts remembers the cut, and the same bingeGroup
+  // in the other cut is not the source chosen.
+  list[0] = row("Torrentio", "Torrentio 1080p", "", "torrentio|1080p", 1080);
+  list[1] = row("Torrentio", "Torrentio 1080p", "", "torrentio|1080p", 1080);
+  snprintf(list[1].edition, sizeof list[1].edition, "SUPERFAN");
+  nList = 2;
+  assert(sourcepref_store("tt5:1:1", &list[1]) == 1);
+  assert(!strcmp(sourcepref_edition("tt5"), "SUPERFAN"));
+  assert(sourcepref_pick("tt5:1:2") == 1);
+  // A pick from a single-cut list keeps the cut it had.
+  nList = 1;
+  list[0] = row("Comet", "Comet 720p", "", "", 720);
+  assert(sourcepref_store("tt5", &list[0]) == 1);
+  assert(!strcmp(sourcepref_edition("tt5"), "SUPERFAN"));
+  // Choosing the standard cut on its own keeps the source and changes the cut.
+  assert(sourcepref_store_edition("tt5", "STANDARD") == 1);
+  assert(sourcepref_store_edition("tt5", "STANDARD") == 0);
+  assert(!strcmp(sourcepref_edition("tt5:3:4"), "STANDARD"));
+  // A version with no source: remembered, read back, not a source to wait for.
+  assert(sourcepref_store_edition("tt6", "EXTENDED") == 1);
+  assert(!sourcepref_has("tt6") && sourcepref_pick("tt6") == -1);
+  profile = 2; assert(!sourcepref_edition("tt6")[0]); profile = 1;
+  assert(!strcmp(sourcepref_edition("tt6"), "EXTENDED"));   // from the file
+  // "All" forgets a version-only line.
+  assert(sourcepref_store_edition("tt6", "") == 1);
+  assert(!sourcepref_edition("tt6")[0]);
+  // A resume point keeps its cut: S1E3 played in STANDARD resumes in STANDARD
+  // though the title is set to EXTENDED, and only that episode.
+  assert(sourcepref_store_edition("tt7", "EXTENDED") == 1);
+  // (Chosen and played in the same second here, so the choice still counts as
+  // the later one; the resume side is checked by sleeping a second past it.)
+  sleep(2);
+  sourcepref_played("tt7", 1, 3, "STANDARD");
+  assert(!strcmp(sourcepref_edition_for("tt7", 1, 3), "STANDARD"));
+  assert(!strcmp(sourcepref_edition_for("tt7", 1, 4), "EXTENDED"));
+  // Read back from the file (another profile in between forces the reload).
+  profile = 2; assert(!sourcepref_edition("tt7")[0]); profile = 1;
+  assert(!strcmp(sourcepref_edition_for("tt7", 1, 3), "STANDARD"));
+  assert(!strcmp(sourcepref_edition_for("tt7", 1, 4), "EXTENDED"));
+  // A version chosen AFTER the resume point wins over it.
+  assert(sourcepref_store_edition("tt7", "STANDARD") == 1);
+  assert(sourcepref_store_edition("tt7", "EXTENDED") == 1);
+  assert(!strcmp(sourcepref_edition_for("tt7", 1, 3), "EXTENDED"));
+  // The pill's last word.
+  sourcepref_store_seen("tt8", "EXTENDED");
+  assert(!strcmp(sourcepref_seen("tt8"), "EXTENDED") && !sourcepref_has("tt8"));
+  sourcepref_forget();
+  printf("ok  version memory: cut with the pick, cut alone, standard, all\n");
+  printf("ok  resume cut: per episode, until a version is chosen after it\n");
 
   printf("all debrid/source tests passed\n");
   return 0;

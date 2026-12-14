@@ -15,7 +15,11 @@
 // From the search, the Discover page, a "See all" grid or the context menu there is
 // no hero on screen to continue from — the flight would start at a rectangle the
 // viewer has never seen — so those pass 0 and get a plain full-bleed fade.
+// shared: 0 = full-bleed fade, 1 = continue from the home's hero, 2 = grow out of
+// item->rect (a poster card on screen, e.g. the search).
 void detail_open(const HomeItem *item, int shared);
+// 1 while the backdrop must be drawn AFTER the screen underneath (card origin).
+int detail_bg_over_screen(void);
 // 1 while the screen that is open was given a shared origin. The home reads it to
 // hand its hero logo over instead of drawing a second copy of it.
 // The title screen's BACKDROP, drawn before whatever is underneath it. It is a
@@ -393,7 +397,7 @@ void detail_tooltip(GfxRect btn, const char *label, float opacity, float a);
 // rasterises and the label came out as "Season 1· 16 Eps". Each side of the dot, the
 // same 16 as NV_DETEP_DOT_SEP on the episode rows underneath — a plain space after it
 // (~8 at 30px) read as cramped next to every other dot in the app.
-#define NV_DETWEB_SEA_DOT     16.0f
+#define NV_DETWEB_SEA_DOT     16.0f   // season -> "8 Eps", no separator
 #define NV_DETWEB_SEA_BORDER   1.0f
 // The focused ring is INSET, so it eats into the pill instead of growing it. Drawn
 // as a ring on the same rect, not as a plate behind it.
@@ -401,6 +405,8 @@ void detail_tooltip(GfxRect btn, const char *label, float opacity, float a);
 #define NV_DETWEB_SEA_FOCUS_BG 0.188f  // rgb(48,48,48)
 // The open list.
 #define NV_DETWEB_SEA_MENU_GAP   8.0f   // anchor base -> the menu's top
+// Between the status badge (ENDED) and the versions tag beside it.
+#define NV_DETW2_VER_GAP        12.0f
 #define NV_DETWEB_SEA_MENU_PADY  4.0f
 #define NV_DETWEB_SEA_MENU_PADX 10.0f   // 9.984 measured
 #define NV_DETWEB_SEA_OPT_H     84.0f

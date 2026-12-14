@@ -24,6 +24,7 @@
 #if defined(__APPLE__) && defined(NV_MPV)
 
 #include "video.h"
+#include "intro.h"
 #include "gl_compat.h"
 
 #include <mpv/client.h>
@@ -171,6 +172,7 @@ int video_play(const char *url) {
   video_stop();
   session++;
   resetSession();
+  intro_file_chapters(NULL, 0, 0);   // the last file's chapters are not this one's
   stallCount = 0;
   setString("video-crop", "");
   setString("pause", "no");
@@ -331,6 +333,28 @@ static void readTracks(void) {
   }
 }
 
+// The file's chapters, as the TV reads them from the MKV header, for the skip
+// markers (intro.c). mpv knows them for any container.
+static void readChapters(void) {
+  MkvChapter ch[MKV_MAX_CHAPTERS];
+  int64_t count = propInt("chapter-list/count", 0), i;
+  int n = 0;
+  double dur = 0;
+  char key[64];
+  mpv_get_property(mpv, "duration", MPV_FORMAT_DOUBLE, &dur);
+  for (i = 0; i < count && n < MKV_MAX_CHAPTERS; i++) {
+    double t = 0;
+    memset(&ch[n], 0, sizeof ch[n]);
+    snprintf(key, sizeof key, "chapter-list/%lld/time", (long long)i);
+    if (mpv_get_property(mpv, key, MPV_FORMAT_DOUBLE, &t) < 0) continue;
+    snprintf(key, sizeof key, "chapter-list/%lld/title", (long long)i);
+    propCopy(key, ch[n].title, sizeof ch[n].title);
+    ch[n].start = t; ch[n].end = -1;
+    n++;
+  }
+  intro_file_chapters(ch, n, dur);
+}
+
 int  video_n_audio(void)    { return nAudio; }
 int  video_n_subtitle(void) { return nSub; }
 const VideoTrack *video_audio(int i)    { return (i >= 0 && i < nAudio) ? &trackAudio[i] : NULL; }
@@ -429,6 +453,7 @@ void video_pump(void) {
       ready = 1;
       calmFrom = nowMs() + NV_CALM_MS;
       readTracks();
+      readChapters();
       printf("[mpv] loaded: audio=%d subtitle=%d\n", nAudio, nSub); fflush(stdout);
       break;
     case MPV_EVENT_VIDEO_RECONFIG: {
