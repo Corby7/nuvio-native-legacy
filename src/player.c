@@ -268,6 +268,8 @@ enum { PLR_PLAY, PLR_NEXT, PLR_CC, PLR_AUDIO, PLR_EPISODES,
 // one "..." at the end of the row. OK on it opens them in its place, with the puck
 // on the first; Back, or the controls going away, folds them up again.
 static int   moreOpen = 0;
+static float moreAnim = 0.0f;   // 0..1 over PLR_MORE_S once it unfolds
+#define PLR_MORE_S 0.32f
 
 static int   is_open = 0, exiting = 0, requestedExit = 0;
 static int   idx = 0;
@@ -1376,7 +1378,7 @@ static int inMore(int act) {
 static void collapseMore(void) {
   if (!moreOpen) return;
   moreOpen = 0;
-  if (inMore(button)) button = PLR_MORE;
+  if (inMore(button)) { focusB[PLR_MORE] = focusB[button]; button = PLR_MORE; }
 }
 
 // THE STREAM'S OWN FACTS, as ONE line: "4K · Dolby Vision · Dolby Atmos".
@@ -1935,7 +1937,9 @@ void player_event(const SDL_Event *e) {
                        if (p) { reqNextT = p->season; reqNextE = p->episode; } }
                      break;
       case PLR_ASPECT: player_aspect_cycle(); break;
-      case PLR_MORE:   moreOpen = 1; button = PLR_ASPECT; break;
+      // The puck hands over in place: same slot, so it must not dip and refill.
+      case PLR_MORE:   moreOpen = 1; moreAnim = 0.0f; button = PLR_ASPECT;
+                       focusB[PLR_ASPECT] = focusB[PLR_MORE]; break;
       // CC and AUDIO open the SAME sheet, but on different columns: pressing
       // "subtitles" and landing on audio made the two buttons look like one.
       case PLR_CC:      reqTracks = 2;     break;   // 2 = the subtitle column
@@ -2412,6 +2416,9 @@ void player_update(float dt, Uint32 now) {
     focusB[i] = anim_spring(focusB[i], target, dt,
                          target > focusB[i] ? NV_SPRING_FOCUS : NV_SPRING_BLUR);
   }
+  // The unfold runs forward only: folding happens with the controls already gone,
+  // or on Back, where the row simply goes back to its short self.
+  moreAnim = moreOpen ? fminf(1.0f, moreAnim + dt / PLR_MORE_S) : 0.0f;
   { float target = (visible && barFocus) ? 1.0f : 0.0f;
     focusBarAnim = anim_spring(focusBarAnim, target, dt,
                          target > focusBarAnim ? NV_SPRING_FOCUS : NV_SPRING_BLUR); }
@@ -3953,9 +3960,26 @@ static void drawPlayer(Uint32 now) {
     // The row's left edge is the BAR's left edge; the first circle is centred half
     // a diameter in from it, so its rim and the bar's end line up.
     float x0   = cx + PLR_BTN_D * 0.5f;
+    // THE UNFOLD: the three buttons slide out of the "..." slot, each a beat
+    // after the one before, and fade in as they go; the dots fade out under the
+    // first. The puck does not move: it is already on that slot.
+    int moreSlot = moreOpen ? rowSlot(row, n, PLR_ASPECT) : -1;
+    float eMore[3] = { 1.0f, 1.0f, 1.0f };
+    for (int k = 0; k < 3; k++) {
+      float t = (moreAnim - k * 0.15f) / 0.70f;
+      t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+      eMore[k] = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    }
     for (int i = 0; i < n; i++) {
       int act = row[i];
       float bcx = x0 + i * step;
+      float aIcon = a;
+      if (moreSlot >= 0 && i >= moreSlot) {
+        int k = i - moreSlot;
+        float e = eMore[k < 3 ? k : 2];
+        bcx = x0 + (moreSlot + k * e) * step;
+        aIcon = a * e;
+      }
       float f = focusB[act];
       // The glyph crosses with the puck under it: white on the picture, black on
       // the white circle, both on the same 180ms the circle fades in on. Switching
@@ -3966,6 +3990,8 @@ static void drawPlayer(Uint32 now) {
         continue;
       }
       buttonCircle(bcx, cyButtons, f, a);
+      if (act == PLR_ASPECT && moreSlot >= 0 && eMore[0] < 1.0f)
+        iconMore(bcx, cyButtons, a * fmaxf(0.0f, 1.0f - moreAnim * 5.0f), luma);
       if (a > 0.3f)
         pointer_zone(bcx - PLR_BTN_D * 0.5f, cyButtons - PLR_BTN_D * 0.5f,
                      PLR_BTN_D, PLR_BTN_D, pointButton, act, 0);
@@ -3978,10 +4004,10 @@ static void drawPlayer(Uint32 now) {
         // Phosphor's stack in BOLD, the weight of every other glyph on this row,
         // and like them it does not fill on focus: the puck is the focus.
         case PLR_SOURCES:  iconFile(bcx, cyButtons, a, luma, "stack", PLR_ICON_H); break;
-        case PLR_STATS:    iconFile(bcx, cyButtons, a, luma, "stats", PLR_ICON_H); break;
-        case PLR_DETAILS:  iconFile(bcx, cyButtons, a, luma, "details", PLR_ICON_H); break;
+        case PLR_STATS:    iconFile(bcx, cyButtons, aIcon, luma, "stats", PLR_ICON_H); break;
+        case PLR_DETAILS:  iconFile(bcx, cyButtons, aIcon, luma, "details", PLR_ICON_H); break;
         case PLR_MORE:     iconMore(bcx, cyButtons, a, luma); break;
-        default:           iconAspect(bcx, cyButtons, a, luma); break;   // PLR_ASPECT
+        default:           iconAspect(bcx, cyButtons, aIcon, luma); break;   // PLR_ASPECT
       }
     }
     // The label under the focused button (.player-control-btn::after): 20/bold at
