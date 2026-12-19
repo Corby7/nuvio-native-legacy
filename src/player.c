@@ -217,8 +217,6 @@ static float seekStepFor(int repeats) {
 // How far the block slides down when hidden. Deliberately small: what makes the
 // movement read is not the distance, it is the spring plus the fade.
 #define PLR_SLIDE       46.0f
-#define PLR_SHOW_W      18.0f   // anim_spring2 frequency coming up
-#define PLR_HIDE_W       9.0f   // and going away
 // The parental guide (.player-parental-*): a 6 bar, the list inset by 20, a 36 line
 // with a 4 gap. They do not go through the ATV block's x2 conversion — the base rule
 // is not redone there.
@@ -298,7 +296,7 @@ static int   cardFocus = 0;
 static int   nextTouched = 0, nextSel = 0;
 static int   skipTouched = 0;
 static int   visible = 0;          // the controls' target (1 = up)
-static float anim = 0.0f, animV = 0.0f;          // 0..1 following `visible`, by spring
+static float anim = 0.0f;          // 0..1 following `visible`, by spring
 static float focusB[PLR_NBTNS];     // each button's focus spring
 // The BAR's focus spring. It used to have none: `barFocus` was a bare int and the
 // track jumped between its two heights in one frame. The web app's track carries
@@ -1031,7 +1029,7 @@ static void openSession(int indexCatalog, const char *url) {
   // has already arrived when the controls appear for the first time.
   { const CatItem *ci = cat_item(idx);
     if (ci && ci->imdb[0]) parental_request(ci->imdb); }
-  playing = 1; visible = 1; anim = 0.0f; animV = 0.0f; entry = 0.0f; entryV = 0.0f;
+  playing = 1; visible = 1; anim = 0.0f; entry = 0.0f; entryV = 0.0f;
   fromDetail = 0; fromHome = 0; flyTexW = 0.0f;
   flyFrom = (GfxRect){ 0, 0, 0, 0 }; flying = 0;
   reqSources = errorSource = reqTracks = reqNextT = reqNextE = reqDetails = 0;
@@ -2405,14 +2403,8 @@ void player_update(float dt, Uint32 now) {
   if (!visible && anim < 0.01f) collapseMore();
   if (epT > 0 && !strstr(lineEp, " · ")) player_set_episode(epT, epE);
 
-  // THE CONTROLS' OWN CURVE. They used the focus spring (first order, k=25), which
-  // leaves at full speed: a third of the block was on screen in the first frame
-  // and it was all there, or all gone, in about 130ms, so it read as a switch.
-  // Now a critically damped spring (anim.h): a soft start and no overshoot. In
-  // is quick, ~260ms to 95%; out is gentler, ~530ms, so the chrome eases off the
-  // picture instead of vanishing from under the viewer's eye.
-  anim = anim_spring2(&animV, anim, visible ? 1.0f : 0.0f, dt,
-                      visible ? PLR_SHOW_W : PLR_HIDE_W);
+  anim = anim_spring(anim, visible ? 1.0f : 0.0f, dt,
+                   visible ? NV_SPRING_FOCUS : NV_SPRING_BLUR);
   // `barFocus` counts here now. The resting button has NO circle any more (the web
   // app's is `background: transparent` until focus), so this spring is the only
   // thing drawing it — and without the guard, moving UP to the bar left the button's
@@ -3672,10 +3664,7 @@ static void drawPlayer(Uint32 now) {
   // ON A HANDOFF THE TRANSPORT WAITS TOO. It came up with the art, and for the first
   // half of the crossfade its title, bar and buttons sat over the title screen's own
   // synopsis and meta lines — two layers of type at once, neither readable.
-  // Opacity runs ahead of the slide (ease-out on anim): the block is legible
-  // while it is still settling in, and on the way out it holds, then fades.
-  float aShow = anim * (2.0f - anim);
-  float a = aShow * entry * (fromDetail ? late : 1.0f);
+  float a = anim * entry * (fromDetail ? late : 1.0f);
   // THE QUICK SEEK'S ALPHA, and the bar's: the bar and its time are drawn at
   // whichever of the two is higher, everything else at the controls' own.
   float q = quickAnim * entry;
