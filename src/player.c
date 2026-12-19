@@ -263,7 +263,11 @@ static float seekStepFor(int repeats) {
 // DETAILS closes the row: it leaves the player, so it is the one action that
 // ends what the others adjust, and it sits where the hand reaches it last.
 enum { PLR_PLAY, PLR_NEXT, PLR_CC, PLR_AUDIO, PLR_EPISODES,
-       PLR_SOURCES, PLR_ASPECT, PLR_STATS, PLR_DETAILS, PLR_NBTNS };
+       PLR_SOURCES, PLR_ASPECT, PLR_STATS, PLR_DETAILS, PLR_MORE, PLR_NBTNS };
+// MORE folds the three buttons reached for least (aspect, stats, details) behind
+// one "..." at the end of the row. OK on it opens them in its place, with the puck
+// on the first; Back, or the controls going away, folds them up again.
+static int   moreOpen = 0;
 
 static int   is_open = 0, exiting = 0, requestedExit = 0;
 static int   idx = 0;
@@ -1033,7 +1037,7 @@ static void openSession(int indexCatalog, const char *url) {
   reportReset();
   skipElapsed = 0; skipChunkEnd = 0; skipAutoHidden = 0; rolledMs = 0; rolledOnce = 0;
   resumeApplied=0;
-  button = PLR_PLAY;
+  button = PLR_PLAY; moreOpen = 0;
   memset(focusB, 0, sizeof focusB);
   posSeg = 0.0f;
   lastInput = openedAt = SDL_GetTicks();
@@ -1350,6 +1354,7 @@ static int rowButtons(int *out) {
   out[n++] = PLR_AUDIO;
   if (epT > 0) out[n++] = PLR_EPISODES;
   if (!trailerMode) out[n++] = PLR_SOURCES;
+  if (!moreOpen) { out[n++] = PLR_MORE; return n; }
   out[n++] = PLR_ASPECT;
   out[n++] = PLR_STATS;
   if (!trailerMode) out[n++] = PLR_DETAILS;
@@ -1362,6 +1367,16 @@ static int rowButtons(int *out) {
 static int rowSlot(const int *row, int n, int action) {
   for (int i = 0; i < n; i++) if (row[i] == action) return i;
   return -1;
+}
+
+static int inMore(int act) {
+  return act == PLR_ASPECT || act == PLR_STATS || act == PLR_DETAILS;
+}
+// Folds the extra buttons away; a puck that was on one of them lands on "...".
+static void collapseMore(void) {
+  if (!moreOpen) return;
+  moreOpen = 0;
+  if (inMore(button)) button = PLR_MORE;
 }
 
 // THE STREAM'S OWN FACTS, as ONE line: "4K · Dolby Vision · Dolby Atmos".
@@ -1840,6 +1855,10 @@ void player_event(const SDL_Event *e) {
 
   if (k == SDLK_ESCAPE || k == SDLK_AC_BACK || k == SDLK_BACKSPACE ||
       k == SDLK_DELETE) {
+    // Back on an unfolded "more" folds it before it leaves the player.
+    if (visible && moreOpen && !barFocus && !cardFocus) {
+      collapseMore(); wake(); return;
+    }
     // BACK IS "NOT NOW" while the Up next tile is up — the tile has no pill for
     // it — and only the next Back leaves the player.
     if (nextCardUp()) {
@@ -1916,6 +1935,7 @@ void player_event(const SDL_Event *e) {
                        if (p) { reqNextT = p->season; reqNextE = p->episode; } }
                      break;
       case PLR_ASPECT: player_aspect_cycle(); break;
+      case PLR_MORE:   moreOpen = 1; button = PLR_ASPECT; break;
       // CC and AUDIO open the SAME sheet, but on different columns: pressing
       // "subtitles" and landing on audio made the two buttons look like one.
       case PLR_CC:      reqTracks = 2;     break;   // 2 = the subtitle column
@@ -2375,6 +2395,8 @@ void player_update(float dt, Uint32 now) {
   // a still frame with no clue that it was they who paused.
   if (visible && playing && !player_loading() && !episodes_is_open() &&
       !stream_sheet_is_open() && !tracks_is_open() && msSince(now, lastInput) > PLR_HIDES_MS) visible = 0;
+  // Once the controls are gone, the row comes back folded.
+  if (!visible && anim < 0.01f) collapseMore();
   if (epT > 0 && !strstr(lineEp, " · ")) player_set_episode(epT, epE);
 
   anim = anim_spring(anim, visible ? 1.0f : 0.0f, dt,
@@ -2454,6 +2476,15 @@ static void iconFile(float cx, float cy, float a, float luma,
 // PLR_ICON_H * 1.15 = 55, which is the size the ATV port gives the PRIMARY button
 // alone; every other button in the web app is 48, and at 55 the row's five
 // secondaries were each a size larger than the sheet says.
+// "...": three round dots, sized to sit with the 48px glyphs' bold strokes.
+static void iconMore(float cx, float cy, float a, float luma) {
+  const float d = 9.0f, step = 16.0f;
+  for (int i = -1; i <= 1; i++) {
+    GfxRect r = { cx + i * step - d * 0.5f, cy - d * 0.5f, d, d };
+    gfx_color(r, 0.5f, luma, luma, luma, a * 0.94f);
+  }
+}
+
 static void iconPlayPause(float cx, float cy, float a, int pause, float luma) {
   iconFile(cx, cy, a, luma, pause ? "pause" : "play", PLR_ICON_H);
 }
@@ -3949,6 +3980,7 @@ static void drawPlayer(Uint32 now) {
         case PLR_SOURCES:  iconFile(bcx, cyButtons, a, luma, "stack", PLR_ICON_H); break;
         case PLR_STATS:    iconFile(bcx, cyButtons, a, luma, "stats", PLR_ICON_H); break;
         case PLR_DETAILS:  iconFile(bcx, cyButtons, a, luma, "details", PLR_ICON_H); break;
+        case PLR_MORE:     iconMore(bcx, cyButtons, a, luma); break;
         default:           iconAspect(bcx, cyButtons, a, luma); break;   // PLR_ASPECT
       }
     }
@@ -3966,7 +3998,7 @@ static void drawPlayer(Uint32 now) {
       if (f > 0.004f) {
         static const char *NAMES[PLR_NBTNS] = {
           "Play", "Next episode", "Subtitles", "Audio", "Episodes", "Sources",
-          "Aspect Ratio", "Stream stats", "Details" };
+          "Aspect Ratio", "Stream stats", "Details", "More" };
         // While the source opens, play has nothing to toggle yet: the design
         // labels it "Starting…" until there is a picture.
         const char *name = button != PLR_PLAY ? NAMES[button]
