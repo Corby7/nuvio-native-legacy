@@ -10,6 +10,7 @@
 #define NV_CATALOG_H
 
 #include <stddef.h>
+#include "addons.h"   // ADDON_URL_MAX
 
 // 40 titles today (14 from the owner's history + 26 from the catalogues). The
 // slack avoids the silent truncation that already happened once: with 32 the
@@ -472,8 +473,8 @@ typedef struct {
   // characters long. At 300 it was silently truncated, the URL assembled here
   // became something else and the catalogue answered with no `metas` — the "See
   // all" screen opened empty with no error at all. addons.c already uses 600 for
-  // the same reason.
-  char base[600];
+  // the same reason. ADDON_URL_MAX now: see addons.h for the 1714-byte one.
+  char base[ADDON_URL_MAX];
   char catId[96];
   // A window into the item array. The rows have NO array of their own: they point
   // into the single catalogue, which is what the library and the search sweep.

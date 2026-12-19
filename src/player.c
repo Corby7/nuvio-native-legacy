@@ -28,6 +28,7 @@
 //      frozen frame with no idea what happened.
 #include "player.h"
 #include "acclib.h"
+#include "extid.h"
 #include "video.h"
 #include "tracks.h"
 #include "gfx.h"
@@ -47,6 +48,7 @@
 #include "subtitle.h"
 #include "intro.h"
 #include "watchedep.h"
+#include "addonevent.h"
 #include "home.h"
 #include "settings.h"
 #include "failures.h"
@@ -461,6 +463,7 @@ static int nextDismissed;
 #define PLR_NEXT_MS (settings_next_countdown() * 1000.0f)
 static float nextElapsed;
 static void reportReset(void);   // see REPORTING WHILE IT PLAYS
+static void aevStop(void);       // the addons' "stop", same place
 
 // THE SKIP BUTTON HIDES ITSELF after ten seconds — the web app's
 // SKIP_INTRO_COUNTDOWN_MS. An intro can run two minutes and the offer is answered
@@ -648,7 +651,10 @@ void player_set_episode(int t, int e) {
     }
   }
   if(idx!=introIdx||epT!=introT||epE!=introE){
-    introIdx=idx;introT=epT;introE=epE;intro_request(c->imdb,epT,epE);
+    // The skip lookup reads the id's own prefix ("kitsu:", "mal:"), so a title
+    // behind a handle goes out as the id the addon gave it.
+    char introId[160];extid_expand(c->imdb,introId,sizeof introId);
+    introIdx=idx;introT=epT;introE=epE;intro_request(introId,epT,epE);
   }
 }
 
@@ -1224,6 +1230,15 @@ static int watchedToEnd(double pos, double dur) {
 // Save BEFORE stopping: video_stop unloads the pipeline and the position goes with
 // it. A title watched to the end counts as watched in full — going back to a card
 // saying "2 min left" when it has actually finished is worse than rounding.
+// A MANUAL SOURCE SWITCH closes the session too, but nothing was finished: the
+// person is leaving this FILE, not the episode. Switching in the last two minutes
+// (the credits of a bad encode, a broken audio track) used to count as watching
+// to the end — the check mark, the account's watched list and a Trakt stop at 90%
+// that marks it, before the new source had played a frame. With this set the
+// position is kept as it is and only the local resume point is written; the new
+// source resumes from it and its own close reports the viewing.
+static int switchingSource;
+
 static void saveProgress(void) {
   //
   // NOT FROM A PLAYBACK THAT NEVER GOT GOING. Back pressed in the first seconds —
@@ -1234,7 +1249,7 @@ static void saveProgress(void) {
   // watching altogether. The checkpoint's own floor, so both writers agree.
   if (hasVideo && video_ready() && durationSeg > 1.0f && !trailerMode &&
       posSeg >= PLR_RESUME_MIN_S) {
-    int done = watchedToEnd(posSeg, durationSeg);
+    int done = !switchingSource && watchedToEnd(posSeg, durationSeg);
     float pos = done ? durationSeg : posSeg;
     const CatItem *ci;
     followTitle();
@@ -1251,11 +1266,17 @@ static void saveProgress(void) {
       char id[64];
       if (epT > 0 && epE > 0) snprintf(id, sizeof id, "%.*s:%d:%d", (int)strcspn(ci->imdb,":"),ci->imdb, epT, epE);
       else snprintf(id, sizeof id, "%s", ci->imdb);
-      trakt_mark(id, pos, durationSeg);
+      if (!switchingSource) trakt_mark(id, pos, durationSeg);
       // The episode list's check mark is a separate record from the progress bar,
       // and nothing here wrote it: it only appeared after the next Trakt read.
       // Set it now; that read corrects it if the server refused.
       if (done && epT > 0 && epE > 0) watchedep_set(ci->imdb, epT, epE, 1);
+      // And to the addons that keep a library (addonevent.h): the episode by
+      // its video id, a film by its own.
+      if (done && epT > 0 && epE > 0)
+        aev_library_episode(AEV_LIBRARY_WATCHED, ci->imdb, epT, epE);
+      else if (done && strcmp(ci->kind, "series"))
+        aev_library(AEV_LIBRARY_WATCHED, "movie", ci->imdb);
       // Without Trakt, the finished film or episode goes into the ACCOUNT's
       // watched list — the one the web and the phone read when Trakt is off.
       if (done && acclib_active()) {
@@ -1268,7 +1289,7 @@ static void saveProgress(void) {
       sync_push_progress();
     }
     printf("[player] progress saved at %.0f/%.0f s%s\n", pos, durationSeg,
-           done ? " (watched)" : "");
+           done ? " (watched)" : switchingSource ? " (source switch)" : "");
     fflush(stdout);
     // AND THE HOME IS ASKED TO REBUILD, which is what makes the row agree with
     // what has just happened.
@@ -1296,6 +1317,7 @@ void player_shutdown(void) {
   // who stayed and scrubbed back has a new position, and that one is saved.
   if (!(endSaved && watchedToEnd(posSeg, durationSeg))) saveProgress();
   endAt = 0; endHeld = 0; endSaved = 0;
+  aevStop();   // before video_stop: the position goes with the pipeline
   if (hasVideo) video_stop();
   reportReset();
   hasVideo = 0; waitingSource = 0; is_open = 0; exiting = 0; requestedExit = 0;
@@ -1307,6 +1329,12 @@ void player_shutdown(void) {
   episodes_close();
   intro_off(); introIdx=introT=introE=-1;
   subtitle_off();
+}
+
+void player_shutdown_source(void) {
+  switchingSource = 1;
+  player_shutdown();
+  switchingSource = 0;
 }
 
 // THE VISIBLE ROW. Episodes only exists for a series, and it sits in the middle of
@@ -2000,6 +2028,25 @@ static void reportReset(void) {
   reported = heldState = -1; heldSince = checkpointAt = 0; checkpointPos = -1.0f;
 }
 
+// THE SAME TRANSITIONS, TO THE ADDONS that declared the Stremio "player"
+// resource (addonevent.h). Kept apart from `reported` because the stop has to
+// name the video the start named, even when the close comes after the title or
+// episode has moved on under the player.
+static int  aevState;            // 0 nothing sent, 1 start sent, 2 pause sent
+static char aevKind[8], aevVideo[64];
+
+static void aevSend(int action) {
+  aev_player(action, aevKind, aevVideo,
+             posSeg > 0.0f ? (long long)(posSeg * 1000.0) : 0,
+             (long long)(durationSeg * 1000.0));
+}
+
+static void aevStop(void) {
+  if (aevState) aevSend(AEV_PLAYER_STOP);
+  aevState = 0;
+  aevKind[0] = aevVideo[0] = 0;
+}
+
 static int traktId(char *id, size_t size) {
   const CatItem *ci;
   followTitle();
@@ -2046,8 +2093,21 @@ static void reportPlayback(Uint32 now) {
   if (state != heldState) { heldState = state; heldSince = now; }
   if (state != reported && now - heldSince >= PLR_REPORT_HOLD_MS) {
     if (traktId(id, sizeof id)) {
+      const CatItem *ci = cat_item(idx);
       if (state) trakt_scrobble_start(id, posSeg, durationSeg);
       else if (reported == 1) trakt_scrobble_pause(id, posSeg, durationSeg);
+      // Another episode under the same session: the old one is stopped first.
+      if (aevState && strcmp(aevVideo, id)) aevStop();
+      if (state && aevState != 1) {
+        snprintf(aevKind, sizeof aevKind, "%s",
+                 ci && ci->kind[0] ? ci->kind : (epT > 0 ? "series" : "movie"));
+        snprintf(aevVideo, sizeof aevVideo, "%s", id);
+        aevState = 1;
+        aevSend(AEV_PLAYER_START);
+      } else if (!state && aevState == 1) {
+        aevState = 2;
+        aevSend(AEV_PLAYER_PAUSE);
+      }
     }
     if (!state && reported == 1) checkpoint(now, "paused");
     reported = state;

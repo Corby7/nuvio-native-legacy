@@ -93,7 +93,7 @@ typedef enum {
   SETTING_HERO_TRAILER_CW,
   SETTING_HERO_FULL, SETTING_HERO_AREA, SETTING_HERO_BAND, SETTING_HERO_TRAILER_SIZE,
   // Catalogue rows
-  SETTING_SUFFIX_KIND, SETTING_HIDE_UNRELEASED, SETTING_SCORES_HOME,
+  SETTING_SUFFIX_KIND, SETTING_HIDE_UNRELEASED, SETTING_ADULT, SETTING_SCORES_HOME,
   // Continue watching. SETTING_CW_ON leads and SETTING_CW_NOT_SHOWN closes: the
   // checks for "a row that needs Continue watching on" read that range.
   SETTING_CW_ON, SETTING_CW_ORDER, SETTING_CW_PLAY,
@@ -293,6 +293,7 @@ static const Option OPTIONS[SETTING_N] = {
   [SETTING_NAME_ADDON] = ESC("Addon name in the catalogue",  V_ON, 2),   // catalogAddonNameEnabled
   [SETTING_SUFFIX_KIND] = ESC("Content type",           V_ON, 2),   // catalogTypeSuffixEnabled
   [SETTING_HIDE_UNRELEASED] = ESC("Hide unreleased",       V_ON, 2),   // hideUnreleasedContent
+  [SETTING_ADULT] = ESC("Adult content",                V_ON, 2),   // local: adultContent
   [SETTING_SCORES_HOME] = ESC("Overall ratings",          V_SCORES, 2),  // homeImdbRatingsVisibility
   [SETTING_GRADIENT_CLASSIC] = ESC("Classic focus gradient", V_ON, 2),   // classicFocusGradientEnabled
 
@@ -399,6 +400,8 @@ static const char *KEY[] = {
   [SETTING_HERO_TRAILER_CW] = "heroTrailerContinueWatching",
   [SETTING_DISCOVER] = "discoverLocation", [SETTING_LABELS] = "posterLabelsEnabled", [SETTING_NAME_ADDON] = "catalogAddonNameEnabled",
   [SETTING_SUFFIX_KIND] = "catalogTypeSuffixEnabled", [SETTING_HIDE_UNRELEASED] = "hideUnreleasedContent",
+  // Local to this port, under a name the web's blob does not use.
+  [SETTING_ADULT] = "nvAdultContent",
   [SETTING_SCORES_HOME] = "homeImdbRatingsVisibility", [SETTING_GRADIENT_CLASSIC] = "classicFocusGradientEnabled",
   [SETTING_CW_ON] = "continueWatchingEnabled", [SETTING_CW_STYLE] = "continueWatchingCardStyle",
   // Local to this port: the web app has no such key, so the blob never touches it.
@@ -472,7 +475,7 @@ static const struct { const char *group, *title; int start, n; const char *blurb
   // No options either: SETTING_N + 1 opens the Trakt list finder (LEVEL_LISTS).
   { NULL, "Find lists",              SETTING_N + 1,                0,
     "Public Trakt lists, like the IMDb Top 250, a director's films or a franchise, added to the Home as rows of their own. Kept on this TV." },
-  { NULL, "Catalogue rows",          SETTING_SUFFIX_KIND,          3,
+  { NULL, "Catalogue rows",          SETTING_SUFFIX_KIND,          4,
     "What the catalogue rows say about themselves and which titles they leave out." },
   { NULL, "Continue watching",       SETTING_CW_ON,                9,
     "Whether the resume row appears, how it is sorted, how its cards look and what counts as next up." },
@@ -549,6 +552,9 @@ static int value[SETTING_N] = {
   [SETTING_NAME_ADDON] = 0,                /* addon name: on */
   [SETTING_SUFFIX_KIND] = 0,                /* content type: on */
   [SETTING_HIDE_UNRELEASED] = 1,                /* hide unreleased: off */
+  // OFF by default: an adult addon or an adult title shows only once someone
+  // has asked for it on this TV.
+  [SETTING_ADULT] = 1,                          /* adult content: off */
   [SETTING_SCORES_HOME] = 0,                /* overall ratings: show (SHOW_ALL) */
   [SETTING_GRADIENT_CLASSIC] = 1,                /* classic focus gradient: off */
 
@@ -731,6 +737,7 @@ int settings_name_addon(void)          { return on(SETTING_NAME_ADDON); }
 int settings_suffix_kind(void)         { return on(SETTING_SUFFIX_KIND); }
 int settings_use_primary_addons(void)  { return on(SETTING_PRIMARY_ADDONS); }
 int settings_hide_unreleased(void){ return on(SETTING_HIDE_UNRELEASED); }
+int settings_adult_content(void)  { return on(SETTING_ADULT); }
 int settings_date_full(void)       { return on(SETTING_DET_DATE_FULL); }
 int settings_scores_home(void)          { return value[SETTING_SCORES_HOME] == 0; }
 int settings_local_discover(void)     { return value[SETTING_DISCOVER]; }
@@ -1363,6 +1370,7 @@ static const char *helpOption(int op) {
     case SETTING_QUALITY: return "The highest resolution the automatic source pick chooses. A source above it is only used when nothing else plays.";
     case SETTING_DV: return "On prefers Dolby Vision sources the TV can show. Off picks other sources first, for a TV without Dolby Vision.";
     case SETTING_ATMOS: return "On prefers sources with Dolby Atmos sound when everything else is equal.";
+    case SETTING_ADULT: return "Addons marked adult, and adult titles in Search, on the Home and on a cast member's page. Off, they are left out everywhere.";
     case SETTING_DISCOVER: return "Where Discover opens from: the button beside the search field, its own row in the sidebar, or nowhere.";
     case SETTING_CW_THUMB: return "Shows the episode's own still on a series' resume card, in place of the series' art.";
     case SETTING_CW_NOT_SHOWN: return "Offers the next episode before it has aired. Off, only episodes already out are suggested.";
@@ -1776,6 +1784,8 @@ void settings_event(const SDL_Event *e) {
     // A different addon list: the next cycle reads it, and its arrival rebuilds
     // the home.
     if (focusOp == SETTING_PRIMARY_ADDONS) sync_resync();
+    // The adult addons' rows come and go with the home's catalogues.
+    if (focusOp == SETTING_ADULT) disc_rebuild();
   }
 }
 
@@ -2261,7 +2271,7 @@ static int highlightOf(void) {
     // The pictures have no cast page or trailer row to point at.
     case SETTING_DEPTH_CAST: case SETTING_DEPTH_TRAILERS: return HL_NONE;
     case SETTING_LANDSCAPE: case SETTING_LABELS: case SETTING_SUFFIX_KIND:
-    case SETTING_HIDE_UNRELEASED: return HL_ROWS;
+    case SETTING_HIDE_UNRELEASED: case SETTING_ADULT: return HL_ROWS;
     case SETTING_QUALITY: case SETTING_DV: case SETTING_ATMOS:
     case SETTING_AUDIO_LANG: case SETTING_AUDIO_ANIME: case SETTING_ANIM: case SETTING_INTRO_SOUND: case SETTING_HOLD_BLUR:
     case SETTING_HOLD_RING:

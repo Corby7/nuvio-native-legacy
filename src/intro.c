@@ -14,6 +14,13 @@
 #define BASIS_TOLERANCE 0.10
 // ...and one that ends this far past the file's end, likewise.
 #define END_SLACK_S     3.0
+// A credits marker with no length of its own (IntroDB's) must end near the
+// file's end: within this share of it, and never less than FOREIGN_MIN_S
+// (room for a post-credits scene). MEASURED: The Office 3x01 on IntroDB has its
+// outro at 21:29-22:16, timed on the ~22-min broadcast cut; on the ~30-min
+// Extended cut that put Up next 8 minutes before the end.
+#define FOREIGN_SHARE   0.10
+#define FOREIGN_MIN_S   180.0
 // A named Opening or Recap chapter outside this range is not one: a "Prologue"
 // of ten minutes is part of the episode.
 #define SHORT_MIN_S     5.0
@@ -85,13 +92,25 @@ int intro_aniskip_parse(const char *j,IntroCandidate *out,int max){
   return n;
 }
 
+// THE LENGTHLESS MARKERS COME FROM ANOTHER CUT when their credits end well before
+// the file does: the whole set is then dropped, the opening too, since a longer
+// cut's cold open moves it as well (a wrong Skip jumps into the episode).
+static int lengthlessForeign(const IntroCandidate *cand,int n,double dur){
+  double room=dur*FOREIGN_SHARE;
+  if(room<FOREIGN_MIN_S)room=FOREIGN_MIN_S;
+  for(int i=0;i<n;i++)
+    if(cand[i].basis<=0&&cand[i].c.kind==INTRO_CREDITS&&dur-cand[i].c.end>room)return 1;
+  return 0;
+}
+
 int intro_pick(const IntroCandidate *cand,int n,int kind,double dur,IntroChunk *out){
-  int best=-1;
+  int best=-1,foreign=dur>0&&lengthlessForeign(cand,n,dur);
   double bestGap=1e18;
   for(int i=0;i<n;i++){
     const IntroCandidate *c=&cand[i];
     double gap;
     if(c->c.kind!=kind)continue;
+    if(foreign&&c->basis<=0)continue;
     if(dur>0){
       if(c->c.start>=dur||c->c.end>dur+END_SLACK_S)continue;
       if(c->basis>0&&fabs(c->basis-dur)>BASIS_TOLERANCE*dur)continue;

@@ -979,7 +979,7 @@ void app_update(float dt, Uint32 now) {
       // chooses never becomes a preference (sourcepref.h).
       { const CatItem *ci = cat_item(title);
         if (ci && ci->imdb[0]) sourcepref_store(ci->imdb, s); }
-      if (player_is_open()) { player_episode_current(&t,&e); player_shutdown(); }
+      if (player_is_open()) { player_episode_current(&t,&e); player_shutdown_source(); }
       else detail_ep_focus(&t,&e);
       player_open(title,NULL);
       player_set_episode(t,e);

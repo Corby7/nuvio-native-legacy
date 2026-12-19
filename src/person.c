@@ -2,6 +2,7 @@
 #include "discover.h"
 #include "net.h"
 #include "js.h"
+#include "settings.h"
 #include <pthread.h>
 #include <string.h>
 #include <stdio.h>
@@ -172,6 +173,9 @@ typedef struct {
   char photo[200], bio[1400], born[120];
   Credit cred[PES_MAX];
   int nCred;
+  // Settings' "Adult content" when the credits were read: adult credits are
+  // dropped at parse time, so an entry read under the other value is stale.
+  int adult;
 } Person;
 
 // EIGHT PEOPLE, because the cast page asks for one on every step down the list and
@@ -189,13 +193,15 @@ static const Person *cur;
 
 static int find(long id) {
   int i;
-  for (i = 0; i < PES_CACHE; i++) if (id > 0 && cache[i].id == id) return i;
+  for (i = 0; i < PES_CACHE; i++)
+    if (id > 0 && cache[i].id == id && cache[i].adult == settings_adult_content()) return i;
   return -1;
 }
 
 static void parse(const char *body, Person *o) {
   char dob[16] = "", place[96] = "";
   int k = 0;
+  o->adult = settings_adult_content();
   js_text(body, NULL, "biography", o->bio, sizeof o->bio);
   { char path[128] = "";
     if (js_text(body, NULL, "profile_path", path, sizeof path) && path[0] == '/')
@@ -231,7 +237,10 @@ static void parse(const char *body, Person *o) {
       c->pop = js_num(p, end, "popularity", 0.0);
       // A talk-show appearance or an award night is a credit with no poster, and a
       // row of grey cards says nothing: "Also in" is for work you can open.
-      if (c->t[0] && c->po[0]) k++;
+      // TMDB marks adult films on the credit itself; the title catches the rest.
+      if (c->t[0] && c->po[0] &&
+          (o->adult || (!js_flag(p, end, "adult", 0) &&
+                        !disc_looks_adult(c->t, NULL, NULL, NULL)))) k++;
       p = js_next(end);
     } }
 

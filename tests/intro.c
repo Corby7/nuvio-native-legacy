@@ -86,6 +86,19 @@ static void aniskip(void) {
   assert(intro_aniskip_parse("<html>", c, 8) == 0);
 }
 
+// IntroDB names no length: its credits must end near the file's end, or the
+// whole answer is another cut's. The Office 3x01, broadcast vs Extended.
+static void lengthless(void) {
+  IntroCandidate c[] = { { { 95, 126, INTRO_OPENING }, 0 }, { { 1289, 1336, INTRO_CREDITS }, 0 } };
+  IntroChunk k;
+  assert(intro_pick(c, 2, INTRO_CREDITS, 1340, &k) && near(k.start, 1289));
+  assert(intro_pick(c, 2, INTRO_OPENING, 1340, &k) && near(k.start, 95));
+  assert(intro_pick(c, 2, INTRO_CREDITS, 1500, &k));          // a post-credits scene
+  assert(!intro_pick(c, 2, INTRO_CREDITS, 1810, &k));
+  assert(!intro_pick(c, 2, INTRO_OPENING, 1810, &k));
+  assert(intro_pick(c, 2, INTRO_CREDITS, 0, &k));             // length not known yet
+}
+
 // The file's chapter beats the database for its kind only.
 static void merging(void) {
   MkvChapter c[] = { ch(0, 100, "Cold Open"), ch(100, 190, "Opening"), ch(190, 1500, "Episode") };
@@ -106,6 +119,7 @@ static void merging(void) {
 int main(void) {
   chapters();
   aniskip();
+  lengthless();
   merging();
   puts("intro: ok");
   return 0;

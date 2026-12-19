@@ -11,6 +11,7 @@
 #include "sync.h"
 #include "js.h"
 #include "jsw.h"
+#include "extid.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -473,7 +474,7 @@ static void syncLibrary(int profile) {
           if (!strncmp(added[j] + 2, f[1], strlen(f[1])) && added[j][2 + strlen(f[1])] == '\t') {
             free(added[j]); added[j] = added[--nAdded]; changed = 1; break;
           }
-      } else if (f[0][0] == '+' && nf >= 8) {
+      } else if (f[0][0] == '+' && nf >= 8 && !extid_is_handle(f[1])) {   // see extid.h
         int present = 0;
         for (j = 0; j < nRows; j++) if (!rows[j].drop && !strcmp(rows[j].id, f[1])) present = 1;
         for (j = 0; j < nAdded; j++)
@@ -593,7 +594,9 @@ static void syncWatched(int profile) {
       char *f[7];
       int nf = splitTabs(line, f, 7), s, e, j;
       nOps++;
-      if (nf < 5 || !f[1][0]) continue;
+      // A title behind a handle (extid.h) is this TV's own name for an addon id:
+      // it means nothing to the account, so its marks stay local.
+      if (nf < 5 || !f[1][0] || extid_is_handle(f[1])) continue;
       s = atoi(f[3]); e = atoi(f[4]);
       for (j = 0; j < nFin; j++)
         if (!strcmp(fin[j].id, f[1]) && fin[j].season == s && fin[j].episode == e) break;

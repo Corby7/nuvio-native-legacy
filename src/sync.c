@@ -7,6 +7,7 @@
 #include "cloud.h"
 #include "profiles.h"
 #include "data.h"
+#include "extid.h"
 #include "addons.h"
 #include "trakt.h"
 #include "catalog.h"
@@ -519,7 +520,9 @@ static void pushProgress(void) {
   // how a title removed from "Continue watching" on the phone came back.
   { int r, w;
     for (r = 0, w = 0; r < n; r++)
-      if (local[r].origin == 1) { if (w != r) local[w] = local[r]; w++; }
+      // A title behind a handle (extid.h) is this TV's own name for an addon
+      // id; the account could not resolve it, so its progress stays here.
+      if (local[r].origin == 1 && !extid_is_handle(local[r].imdb)) { if (w != r) local[w] = local[r]; w++; }
     if (w != n) printf("[sync] %d local progress line(s) held back:"
                        " copies of the account, not playback here\n", n - w);
     n = w; }

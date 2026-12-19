@@ -1,4 +1,5 @@
 #include "trakt.h"
+#include "addonevent.h"
 #include "net.h"
 #include "js.h"
 #include "watchedep.h"
@@ -1353,6 +1354,8 @@ int trakt_watched_kind(const char *imdb, const char *kind, int mark) {
     acclib_watched(id, kind_item(kind, imdb), 0, 0, mark);
     cat_history_set_id(id, kind_item(kind, imdb), mark);
     stateWrite(&historyState, TK_OP_CONFIRMED);
+    aev_library(mark ? AEV_LIBRARY_WATCHED : AEV_LIBRARY_UNWATCHED,
+                kind_item(kind, imdb), id);
     return 1;
   }
   if (!on || !imdb || imdb[0] != 't') {
@@ -1380,6 +1383,8 @@ int trakt_watched_kind(const char *imdb, const char *kind, int mark) {
     return 0;
   }
   else pthread_detach(threadHistory);
+  aev_library(mark ? AEV_LIBRARY_WATCHED : AEV_LIBRARY_UNWATCHED,
+              kind_item(kind, imdb), imdb);
   return 1;
 }
 
@@ -1389,6 +1394,7 @@ int trakt_watchlist_kind(const char *imdb, const char *kind, int add) {
   if (!on && acclib_active() && imdb && !strncmp(imdb, "tt", 2)) {
     acclib_list(imdb, kind_item(kind, imdb), add);
     stateWrite(&listState, TK_OP_CONFIRMED);
+    aev_library(add ? AEV_LIBRARY_ADD : AEV_LIBRARY_REMOVE, kind_item(kind, imdb), imdb);
     return 1;
   }
   if (!on || !imdb || imdb[0] != 't') {
@@ -1415,6 +1421,7 @@ int trakt_watchlist_kind(const char *imdb, const char *kind, int add) {
     return 0;
   }
   else pthread_detach(threadList);
+  aev_library(add ? AEV_LIBRARY_ADD : AEV_LIBRARY_REMOVE, kind_item(kind, imdb), imdb);
   return 1;
 }
 

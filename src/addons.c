@@ -6,6 +6,7 @@
 #include "lang.h"
 #include "settings.h"
 #include "data.h"
+#include "extid.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,8 +24,20 @@
 // the account stores: the account's addon list carries a name and a URL, nothing
 // more. It lives here because the owner's COLLECTIONS reference catalogues by
 // addonId, and only the manifest can match the two (see addons_note_id).
-static struct { char name[64]; char base[600]; char id[96];
-                int source, catalog, subtitle; } addon[ADD_MAX];
+// `stream`, `meta` and `subs` are what the manifest says the addon answers for
+// (see addons_note_manifest). `types` and `prefixes` are tab-delimited with a tab
+// at both ends ("\tmovie\tseries\t") so one strstr matches a whole word; empty
+// means the manifest set no limit.
+typedef struct { int known, has; char types[160]; char prefixes[640]; } Caps;
+typedef struct { char name[64]; char base[ADDON_URL_MAX]; char id[96];
+                 int source, catalog, subtitle;
+                 // The manifest's `behaviorHints.adult`: left out entirely while
+                 // Settings' "Adult content" is off (see hidden()).
+                 int adult;
+                 Caps stream, meta, subs;
+                 // The Stremio event resources (addonevent.h).
+                 Caps player, library; } Addon;
+static Addon addon[ADD_MAX];
 static int nAddon;
 static _Atomic AddState state = ADD_STOPPED;
 static pthread_t thread;
@@ -36,7 +49,7 @@ static void preForget(void);
 // --- reading the configuration file ------------------------------------------
 
 int addons_load(const char *dirArt) {
-  char path[600], line[900];
+  char path[600], line[ADDON_URL_MAX + 200];
   FILE *f;
   snprintf(path, sizeof path, "%s/addons.txt", dirArt ? dirArt : ".");
   f = fopen(path, "r");
@@ -104,9 +117,34 @@ static int listChanged;
 
 int addons_took_change(void) { int v = listChanged; listChanged = 0; return v; }
 
+// What was learned from an addon's manifest, carried over by URL. The list is
+// rewritten on EVERY sync, slot by slot, and the manifests are only read again
+// when it really changed — so without this an unchanged sync would forget them,
+// and a reordered one would pin one addon's rules on another.
+static void keepLearned(const Addon *old, int nOld, Addon *a) {
+  int k;
+  memset(a->id, 0, sizeof a->id);
+  memset(&a->stream, 0, sizeof a->stream);
+  memset(&a->meta, 0, sizeof a->meta);
+  memset(&a->subs, 0, sizeof a->subs);
+  memset(&a->player, 0, sizeof a->player);
+  memset(&a->library, 0, sizeof a->library);
+  a->adult = 0;
+  for (k = 0; k < nOld; k++)
+    if (!strcmp(old[k].base, a->base)) {
+      memcpy(a->id, old[k].id, sizeof a->id);
+      a->stream = old[k].stream; a->meta = old[k].meta; a->subs = old[k].subs;
+      a->player = old[k].player; a->library = old[k].library;
+      a->adult = old[k].adult;
+      return;
+    }
+}
+
 int addons_set_list(const AddonRemote *new, int n) {
-  int i, accepted = 0;
+  int i, accepted = 0, nOld = nAddon;
   unsigned before = listSignature();
+  static Addon old[ADD_MAX];
+  memcpy(old, addon, sizeof old);
   if (!new || n <= 0) {
     // Empty does not replace. See the comment in the header: an empty response
     // is indistinguishable from a deletion, and the difference between the two
@@ -139,6 +177,7 @@ int addons_set_list(const AddonRemote *new, int n) {
     addon[accepted].source = 1;
     addon[accepted].catalog = 1;
     addon[accepted].subtitle = 1;
+    keepLearned(old, nOld, &addon[accepted]);
     accepted++;
   }
   for (; i < n; i++)
@@ -207,6 +246,193 @@ const char *addons_base_for_id(const char *id) {
   if (!id || !*id) return "";
   for (i = 0; i < nAddon; i++)
     if (addon[i].id[0] && !strcmp(addon[i].id, id)) return addon[i].base;
+  return "";
+}
+
+// --- what the manifest says an addon answers for ------------------------------
+
+static const char *spaceSkip(const char *p) {
+  while (*p && (unsigned char)*p <= ' ') p++;
+  return p;
+}
+
+// Past the string starting at `p` (on its opening quote).
+static const char *stringEnd(const char *p) {
+  for (p++; *p && *p != '"'; p++) if (*p == '\\' && p[1]) p++;
+  return *p ? p + 1 : p;
+}
+
+// The value of `key` among the DIRECT members of the object at `obj` ('{'), or
+// NULL. js_array/js_text search the whole range, and a manifest's top level and
+// its resource objects both carry "types" and "idPrefixes" — the first match in
+// text order is not necessarily the one asked about.
+static const char *memberOf(const char *obj, const char *key) {
+  const char *p, *end;
+  size_t n = strlen(key);
+  if (!obj || *obj != '{') return NULL;
+  end = js_end(obj);
+  p = spaceSkip(obj + 1);
+  while (p < end && *p == '"') {
+    const char *k = p + 1, *ke = stringEnd(p);
+    p = spaceSkip(ke);
+    if (*p != ':') return NULL;
+    p = spaceSkip(p + 1);
+    if ((size_t)(ke - 1 - k) == n && !strncmp(k, key, n)) return p;
+    // Skip the value.
+    if (*p == '{' || *p == '[') p = js_end(p);
+    else if (*p == '"') p = stringEnd(p);
+    else while (p < end && *p != ',' && *p != '}') p++;
+    p = spaceSkip(p);
+    if (*p == ',') p = spaceSkip(p + 1);
+  }
+  return NULL;
+}
+
+// A JSON array of strings into "\ta\tb\t". Left EMPTY when it does not fit:
+// a list cut short would refuse what its missing half allows, and no limit is
+// the safe reading of a list we could not hold.
+static void listOf(const char *v, char *dst, size_t size) {
+  size_t k = 0;
+  const char *end;
+  dst[0] = 0;
+  if (!v || *v != '[' || size < 2) return;
+  end = js_end(v);
+  dst[k++] = '\t';
+  for (v = spaceSkip(v + 1); v < end && *v != ']'; ) {
+    if (*v == '"') {
+      const char *s = v + 1, *e = stringEnd(v);
+      size_t len = (size_t)(e - 1 - s);
+      if (k + len + 2 > size) { dst[0] = 0; return; }
+      memcpy(dst + k, s, len); k += len; dst[k++] = '\t';
+      v = e;
+    } else if (*v == '{' || *v == '[') v = js_end(v);
+    else v++;
+    v = spaceSkip(v);
+    if (*v == ',') v = spaceSkip(v + 1);
+  }
+  dst[k] = 0;
+  if (k == 1) dst[0] = 0;   // an empty array sets no limit either
+}
+
+// One resource's caps. A bare name inherits the manifest's types and prefixes;
+// an object brings its own, and inherits whichever of the two it leaves out.
+static void capsOf(const char *manifest, const char *resources, const char *name,
+                   Caps *c) {
+  const char *r, *end;
+  memset(c, 0, sizeof *c);
+  c->known = 1;
+  end = js_end(resources);
+  for (r = spaceSkip(resources + 1); r < end && *r != ']'; ) {
+    const char *own = NULL;
+    if (*r == '"') {
+      const char *e = stringEnd(r);
+      if ((size_t)(e - r - 2) == strlen(name) && !strncmp(r + 1, name, strlen(name)))
+        c->has = 1;
+      r = e;
+    } else if (*r == '{') {
+      char nm[32] = "";
+      const char *v = memberOf(r, "name");
+      if (v && *v == '"') {
+        size_t len = (size_t)(stringEnd(v) - v - 2);
+        if (len < sizeof nm) { memcpy(nm, v + 1, len); nm[len] = 0; }
+      }
+      if (!strcmp(nm, name)) { c->has = 1; own = r; }
+      r = js_end(r);
+    } else r++;
+    if (c->has) {
+      const char *t = own ? memberOf(own, "types") : NULL;
+      const char *p = own ? memberOf(own, "idPrefixes") : NULL;
+      listOf(t ? t : memberOf(manifest, "types"), c->types, sizeof c->types);
+      listOf(p ? p : memberOf(manifest, "idPrefixes"), c->prefixes, sizeof c->prefixes);
+      return;
+    }
+    r = spaceSkip(r);
+    if (*r == ',') r = spaceSkip(r + 1);
+  }
+}
+
+// The Stremio rule: the type has to be listed, and the id has to start with one
+// of the prefixes — each check only when the manifest sets it. A manifest not
+// read yet allows everything, which is how every addon was asked before.
+static int capsAccept(const Caps *c, const char *kind, const char *id) {
+  if (!c->known) return 1;
+  if (!c->has) return 0;
+  if (c->types[0] && kind && *kind) {
+    char t[48];
+    snprintf(t, sizeof t, "\t%s\t", kind);
+    if (!strstr(c->types, t)) return 0;
+  }
+  if (c->prefixes[0] && id) {
+    const char *p = c->prefixes + 1;
+    while (*p) {
+      size_t len = strcspn(p, "\t");
+      if (len && !strncmp(id, p, len)) return 1;
+      p += len + 1;
+    }
+    return 0;
+  }
+  return 1;
+}
+
+void addons_note_manifest(const char *base, const char *body) {
+  const char *res;
+  int i;
+  if (!base || !*base || !body || *body != '{') return;
+  res = memberOf(body, "resources");
+  for (i = 0; i < nAddon; i++) {
+    Addon *a = &addon[i];
+    if (strcmp(a->base, base)) continue;
+    { const char *bh = memberOf(body, "behaviorHints");
+      a->adult = (bh && *bh == '{') ? js_flag(bh, js_end(bh), "adult", 0) : 0; }
+    // No `resources` at all is a manifest we cannot read rules from: leave the
+    // addon asked about everything, as before.
+    if (!res || *res != '[') return;
+    capsOf(body, res, "stream", &a->stream);
+    capsOf(body, res, "meta", &a->meta);
+    capsOf(body, res, "subtitles", &a->subs);
+    capsOf(body, res, "player", &a->player);
+    capsOf(body, res, "library", &a->library);
+    printf("[addons] '%s': stream %s%s%s, meta %s%s\n", a->name,
+           a->stream.has ? "yes" : "no",
+           a->stream.types[0] ? " types" : "", a->stream.types[0] ? a->stream.types : "",
+           a->meta.has ? "yes" : "no", a->adult ? ", adult" : "");
+    return;
+  }
+}
+
+// An adult addon while Settings' "Adult content" is off: asked for nothing.
+static int hidden(int i) {
+  return addon[i].adult && !settings_adult_content();
+}
+
+int addons_event_accepts(int i, const char *resource, const char *kind,
+                         const char *id) {
+  const Caps *c;
+  if (i < 0 || i >= nAddon || !resource || hidden(i)) return 0;
+  if (!strcmp(resource, "player")) c = &addon[i].player;
+  else if (!strcmp(resource, "library")) c = &addon[i].library;
+  else return 0;
+  // Declared, not assumed: capsAccept lets an unread manifest through, which
+  // is right for streams and wrong for events nobody asked for.
+  return c->known && c->has && capsAccept(c, kind, id);
+}
+
+int addons_adult_base(const char *base) {
+  int i;
+  if (!base) return 0;
+  for (i = 0; i < nAddon; i++)
+    if (!strcmp(addon[i].base, base)) return addon[i].adult;
+  return 0;
+}
+
+const char *addons_meta_base(const char *kind, const char *id) {
+  char full[1200];
+  int i;
+  if (!id || !*id) return "";
+  extid_expand(id, full, sizeof full);
+  for (i = 0; i < nAddon; i++)
+    if (addon[i].meta.known && !hidden(i) && capsAccept(&addon[i].meta, kind, full))
+      return addon[i].base;
   return "";
 }
 
@@ -373,7 +599,7 @@ static void *fetchSubtitles(void *u) {
   for (;;) {
     // On the heap: 200 of them are ~180 KB, too much for a thread's stack.
     Subtitle *found = calloc(SUB_MAX, sizeof *found);
-    char id[64], kind[16], extra[sizeof subExtra];
+    char id[64], kind[16], extra[sizeof subExtra], full[1200];
     unsigned generation;
     int nFound = 0, season, episode, i, superseded = 0;
 
@@ -387,16 +613,17 @@ static void *fetchSubtitles(void *u) {
     generation = subGeneration;
     pthread_mutex_unlock(&subLock);
     episodeRequest(id, &season, &episode);
+    extid_expand(id, full, sizeof full);
 
     for (i = 0; i < nAddon && nFound < SUB_MAX; i++) {
-      char url[2600], *body;
+      char url[ADDON_REQ_MAX + 1400], *body;   // + the file extra (videoHash, filename)
       const char *p;
     // An addon that does not declare subtitles is not queried: AIOStreams would
     // answer empty and so would Xperience, two round trips with no return.
-      if (!addon[i].subtitle) continue;
+      if (!addon[i].subtitle || hidden(i) || !capsAccept(&addon[i].subs, kind, full)) continue;
       // The Stremio path for an extra is one more segment: /subtitles/<type>/<id>/<extra>.json
       snprintf(url, sizeof url, "%s/subtitles/%s/%s%s%s.json",
-               addon[i].base, kind, id, extra[0] ? "/" : "", extra);
+               addon[i].base, kind, full, extra[0] ? "/" : "", extra);
       body = net_download(url, 25);
       if (requestChanged(generation)) { free(body); superseded = 1; break; }
       if (!body) { data_log("addons.log", "subtitles %s from '%s': no answer", id, addon[i].name); continue; }
@@ -514,7 +741,9 @@ static void addons_fetch_subtitles_extra(const char *imdb, const char *kind, con
     snprintf(id, sizeof id, "%s:1:1", imdb);
   else
     snprintf(id, sizeof id, "%s", imdb);
-  snprintf(tp, sizeof tp, "%s", series ? "series" : "movie");
+  // An addon's own type goes through as it is ("Porn", "anime"): forcing it to
+  // movie asked every addon about a type the title is not.
+  snprintf(tp, sizeof tp, "%s", series ? "series" : (kind && *kind ? kind : "movie"));
 
   pthread_mutex_lock(&subLock);
   if (!strcmp(id, subId) && !strcmp(tp, subKind) && (threadSubAlive || nSubs > 0)) {
@@ -660,6 +889,9 @@ typedef struct {
 // and the next-episode prefetch can be running at the same time.
 typedef struct {
   const char *id, *kind;
+  // `id` as the addons are asked for it: a long addon id comes back from its
+  // handle here (extid.h). Expanded once, not once per addon.
+  char full[1200];
   BucketSource *buckets;
   int nBuckets, nextBucket;
   pthread_mutex_t lock;
@@ -669,14 +901,14 @@ static void *threadSources(void *u) {
   Round *r = (Round *)u;
   for (;;) {
     int mine, i;
-    char url[900], *body;
+    char url[ADDON_REQ_MAX], *body;
     pthread_mutex_lock(&r->lock);
     if (r->nextBucket >= r->nBuckets) { pthread_mutex_unlock(&r->lock); return NULL; }
     mine = r->nextBucket++;
     pthread_mutex_unlock(&r->lock);
     i = r->buckets[mine].idx;
     snprintf(url, sizeof url, "%s/stream/%s/%s.json",
-             addon[i].base, r->kind, r->id);
+             addon[i].base, r->kind, r->full);
     // 12 s and not 25: with the addons in parallel the timeout stops adding up,
     // but it is still the time the owner waits for the slowest one.
     body = net_download(url, 12);
@@ -699,11 +931,12 @@ static void roundOpen(Round *r, const char *id, const char *kind) {
   int i;
   memset(r, 0, sizeof *r);
   r->id = id; r->kind = kind;
+  extid_expand(id, r->full, sizeof r->full);
   pthread_mutex_init(&r->lock, NULL);
   r->buckets = calloc((size_t)(nAddon > 0 ? nAddon : 1), sizeof(BucketSource));
   if (r->buckets)
     for (i = 0; i < nAddon; i++)
-      if (addon[i].source) {
+      if (addon[i].source && !hidden(i) && capsAccept(&addon[i].stream, kind, r->full)) {
         r->buckets[r->nBuckets].shown = -1;
         r->buckets[r->nBuckets++].idx = i;
       }

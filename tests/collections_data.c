@@ -2,6 +2,15 @@
 #include <assert.h>
 #include <unistd.h>
 #include "../src/discover.c"
+// What discover.c links against beyond the network, stubbed: adult titles shown
+// (nothing here is adult), ids stored as they are, backdrops left alone.
+int settings_adult_content(void) { return 1; }
+void extid_store(const char *full, char *dst, size_t size) { snprintf(dst, size, "%s", full); }
+void extid_handle(const char *full, char *dst, size_t size) { snprintf(dst, size, "%s", full); }
+int extid_is_handle(const char *id) { (void)id; return 0; }
+void extid_note_video(const char *h, int s, int e, const char *v) { (void)h; (void)s; (void)e; (void)v; }
+int extid_expand(const char *id, char *dst, size_t size) { snprintf(dst, size, "%s", id); return 1; }
+void cat_backdrop_shrink(char *url, unsigned size, unsigned width) { (void)url; (void)size; (void)width; }
 static int calls;
 static pthread_mutex_t fakeLock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fakeCond=PTHREAD_COND_INITIALIZER;

@@ -10,6 +10,7 @@
 // presses.
 #ifndef NV_CTXMENU_H
 #define NV_CTXMENU_H
+#include "addons.h"   // ADDON_URL_MAX
 #include <SDL2/SDL.h>
 #include "gfx.h"
 
@@ -21,7 +22,7 @@
 // it apart from a plain catalogue card and offered no way to remove it.
 // `key` and `styleable` are the row's own: set, the menu offers "Row style", and
 // the home is handed the key back to open the styles for (ctx_requested_row_style).
-typedef struct { char title[96], base[600], kind[8], catId[96], key[192];
+typedef struct { char title[96], base[ADDON_URL_MAX], kind[8], catId[96], key[192];
                  int continueRow, styleable; } CtxCatalog;
 
 // `index` is the position in the global catalogue.

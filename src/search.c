@@ -62,6 +62,8 @@
 #include "detail.h"   // NV_DETWEB_TIP_*, the circle-button tooltip
 #include "data.h"
 #include "ime.h"
+#include "hold.h"
+#include "ctxmenu.h"
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
@@ -124,6 +126,14 @@ static char pendingTerm[SEARCH_MAX_QUERY * 2];
 static Uint32 typedAt;
 // An ENTER that found no rows yet: when they arrive, the focus goes down to them.
 static int focusOnArrival = 0;
+// Whether a rebuild of the rows keeps the focus on the TITLE it is on (1) or on
+// the first card (0). The rows are rebuilt as each addon answers, and a better
+// match can arrive in front of what is focused: searching Game of Thrones landed
+// on the first answer's top card, then the series came in ahead of it and the
+// focus followed the old card to the second place, the series scrolled off to
+// the left. Until the owner moves in the rows the focus stays on the best match;
+// once they have (or a picked suggestion put it on its card) it stays on theirs.
+static int resKeep = 0;
 
 // Results grouped by CATALOGUE, as in the web app: one row per catalogue that
 // had at least one matching title. The items are indices into the global
@@ -137,7 +147,7 @@ static int focusOnArrival = 0;
 static struct {
   char title[96];       // the catalogue's name ("Top 100 Today - Film")
   char origin[64];      // the addon it came from; empty when not known
-  char base[600];       // the catalogue itself, for the "See All" button …
+  char base[ADDON_URL_MAX]; // the catalogue itself, for the "See All" button …
   char kind[8];         // … which needs all three, or it cannot be drawn
   char catId[96];
   // The term an ADDON row was searched with; empty on a row filtered out of the
@@ -364,6 +374,32 @@ static void historyAdd(const char *term) {
   historySave();
 }
 
+// HOLD OK ON A CHIP: its own menu, "Remove" and "Clear all". The web app has no
+// way to forget a term short of clearing the browser's storage; on a TV a typo
+// or a title searched for someone else would sit in the empty state for good.
+// A tap still runs the search, as it always did.
+static Hold chipHold;
+static int  menuChip = -1;    // the chip the open menu is about
+enum { CHIP_MENU_REMOVE = 1, CHIP_MENU_CLEAR };
+
+static void historyRemove(int i) {
+  int j;
+  if (i < 0 || i >= nHist) return;
+  for (j = i; j < nHist - 1; j++) {
+    snprintf(hist[j], sizeof hist[j], "%s", hist[j + 1]);
+    animChip[j] = animChip[j + 1];
+  }
+  nHist--;
+  animChip[nHist] = 0.0f;
+  historySave();
+}
+
+static void historyClear(void) {
+  nHist = 0;
+  memset(animChip, 0, sizeof animChip);
+  historySave();
+}
+
 // BACK TO THE HEADER, from wherever the focus was. One function because it is
 // two facts, not one: which panel, and that the landing place inside it is the
 // FIELD and never the microphone. Leaving headCol alone would drop the focus on
@@ -384,7 +420,10 @@ typedef struct {
   char id[24];            // "tt0816692", "kitsu:1", or empty
   char title[160];        // as the addon wrote it, for the suggestion line
   char norm[160];         // normalized, for matching and for merging
-  char kind[8];           // the TARGET's type: "movie", "series", …
+  char kind[8];           // the TARGET's heading: "movie", "series", "anime", …
+  // What the title IS ("series" for an anime series): the merge compares this,
+  // so Frieren from the anime search folds into the Series row's Frieren.
+  char itemKind[8];
   int  year;              // 0 when the addon sends none
   int  sources;           // how many addons returned it
   int  bestPos;           // its best place in any one addon's list
@@ -446,6 +485,7 @@ static const char *kindLabel(const char *kind) {
   if (!strcmp(kind, "movie"))  return "Movie";
   if (!strcmp(kind, "series")) return "Series";
   if (!strcmp(kind, "tv"))     return "Channel";
+  if (!strcmp(kind, "anime"))  return "Anime";
   return "";
 }
 
@@ -504,7 +544,7 @@ static int candCompare(const void *a, const void *b) {
 // IMDb id against a Kitsu one — the same name, type and year.
 static int sameTitle(const Cand *c, const char *id, const char *norm,
                      const char *kind, int year) {
-  if (strcmp(c->kind, kind)) return 0;
+  if (strcmp(c->itemKind, kind)) return 0;
   if (id[0] && c->id[0] && !strcmp(c->id, id)) return 1;
   return !strcmp(c->norm, norm) && (!c->year || !year || c->year == year);
 }
@@ -576,6 +616,7 @@ static int rankCandidates(const char *target, const char *targetSquashed) {
   for (t = 0; t < nTargets; t++) {
     int n = disc_search_target_n(t, fetched);
     const char *kind = disc_search_target_kind(t);
+    const char *itemKind = disc_search_target_item_kind(t);
     for (i = 0; i < n; i++) {
       char title[160], id[24], meta[96], norm[160];
       int year;
@@ -584,7 +625,7 @@ static int rankCandidates(const char *target, const char *targetSquashed) {
       normalize(title, norm, sizeof norm);
       year = yearOf(meta);
       for (k = 0; k < nCand; k++)
-        if (sameTitle(&cand[k], id, norm, kind, year)) break;
+        if (sameTitle(&cand[k], id, norm, itemKind, year)) break;
       if (k < nCand) {
         cand[k].sources++;
         if (i < cand[k].bestPos) cand[k].bestPos = i;
@@ -598,6 +639,7 @@ static int rankCandidates(const char *target, const char *targetSquashed) {
         snprintf(c->title, sizeof c->title, "%s", title);
         snprintf(c->norm, sizeof c->norm, "%s", norm);
         snprintf(c->kind, sizeof c->kind, "%s", kind);
+        snprintf(c->itemKind, sizeof c->itemKind, "%s", itemKind);
         c->year = year;
         c->sources = 1;
         c->bestPos = i;
@@ -666,6 +708,7 @@ static void arrivalFocus(void) {
     panel = PANEL_RES;
     focusRes.row = pickRow >= 0 ? pickRow : 0;
     focusRes.column = pickRow >= 0 ? pickCol : 0;
+    resKeep = pickRow >= 0;
     focusOnArrival = 0;
   }
 }
@@ -675,7 +718,7 @@ static void arrivalFocus(void) {
 // always agree on a release year.
 static int isPicked(const Cand *c) {
   if (pickedId[0] && c->id[0]) return !strcmp(pickedId, c->id);
-  if (strcmp(c->norm, pickedNorm) || strcmp(c->kind, pickedKind)) return 0;
+  if (strcmp(c->norm, pickedNorm) || strcmp(c->itemKind, pickedKind)) return 0;
   return !pickedYear || !c->year || abs(pickedYear - c->year) <= 1;
 }
 
@@ -684,7 +727,8 @@ static int isPicked(const Cand *c) {
 static void refilter(void) {
   char target[SEARCH_MAX_QUERY * 2], targetSquashed[SEARCH_MAX_QUERY * 2];
   int previous = -1, sameQuery = !strcmp(queryFiltered, query);
-  if (sameQuery && panel == PANEL_RES && focusRes.row < nFilter &&
+  if (!sameQuery) resKeep = 0;
+  if (sameQuery && resKeep && panel == PANEL_RES && focusRes.row < nFilter &&
       focusRes.column < filter[focusRes.row].n)
     previous = filter[focusRes.row].items[focusRes.column];
   int heldRows = nFilter;
@@ -1161,6 +1205,7 @@ static void pointRes(int r, int c) {
   if (ime_is_open() || r < 0 || r >= nFilter) return;
   if (focusRes.row != r) focusRes.columnRemembered[focusRes.row] = focusRes.column;
   panel = PANEL_RES; focusRes.row = r; focusRes.column = c;
+  resKeep = 1;
   follow = 0;
 }
 // A page of a results row at a time: the row's goal moves by as many whole cards
@@ -1203,6 +1248,14 @@ void search_event(const SDL_Event *e) {
     refilter();
     return;
   }
+
+  // OK on a chip only ARMS: a release before NV_HOLD_MS is the tap that runs
+  // the search, a hold opens the chip's menu (search_update).
+  { int tap = 0;
+    if (hold_event(&chipHold, e, panel == PANEL_HIST && histShown() && !ime_is_open(), &tap)) {
+      if (tap && panel == PANEL_HIST) applyHistory(chipAt(focusHist.row, focusHist.column));
+      return;
+    } }
 
   if (e->type != SDL_KEYDOWN) return;
   SDL_Keycode k = e->key.keysym.sym;
@@ -1367,15 +1420,13 @@ void search_event(const SDL_Event *e) {
         else focus_move_grid(&focusHist, 0, -1);
         break;
       case SDLK_DOWN:  focus_move_grid(&focusHist, 0, 1); break;
-      case SDLK_RETURN: case SDLK_KP_ENTER:
-        applyHistory(chipAt(focusHist.row, focusHist.column));
-        break;
       case SDLK_BACKSPACE: goBack(); break;
       default: break;
     }
     return;
   }
 
+  if (k == SDLK_LEFT || k == SDLK_RIGHT || k == SDLK_UP || k == SDLK_DOWN) resKeep = 1;
   switch (k) {
     case SDLK_LEFT:
       // Going back from the results' first column returns the focus to whatever
@@ -1507,6 +1558,27 @@ void search_update(float dt, Uint32 now) {
       animKey[f][c] = anim_spring(animKey[f][c], target, dt,
                                   target > animKey[f][c] ? NV_SPRING_FOCUS : NV_SPRING_BLUR);
     }
+  hold_animate(&chipHold, dt, now);
+  if (hold_fired(&chipHold, now)) {
+    int i = chipAt(focusHist.row, focusHist.column);
+    if (i >= 0 && i < nHist) {
+      CtxOption o[2] = {
+        { "Remove from recent searches", "ctx_x", NULL, CHIP_MENU_REMOVE },
+        { "Clear all recent searches",   "ctx_minus", NULL, CHIP_MENU_CLEAR },
+      };
+      menuChip = i;
+      ctx_set_anchor(chipRect[i], chipRect[i].h * 0.5f);
+      ctx_open_custom(hist[i], "Recent search", o, nHist > 1 ? 2 : 1);
+      // The release goes to the menu, which swallows it itself: left armed
+      // here, the NEXT release anywhere on the screen would be eaten.
+      chipHold.fired = 0;
+    }
+  }
+  { int id = ctx_requested_custom();
+    if (id == CHIP_MENU_REMOVE) historyRemove(menuChip);
+    else if (id == CHIP_MENU_CLEAR) historyClear();
+    if (id >= 0 || !ctx_is_open()) menuChip = -1;
+    if (id >= 0 && panel == PANEL_HIST && !histShown()) toHeader(); }
   for (int i = 0; i < nHist; i++) {
     float target = (panel == PANEL_HIST && chipRow[i] == focusHist.row &&
                     chipColumn[i] == focusHist.column) ? 1.0f : 0.0f;
@@ -1564,7 +1636,12 @@ void search_update(float dt, Uint32 now) {
       if (dir + slack - targetX > util) targetX = dir + slack - util;
       if (left - targetX < 0.0f) targetX = left;
     }
-    if (!follow) targetX = goalX[r];
+    // WHILE THE POINTER IS UP the row holds its goal, the home's rule. The
+    // wheel's notches arrive as arrows and set `follow` again, which is right
+    // for the vertical scroll, but sideways it slid the newly focused row to
+    // whatever column it remembered: rolling the wheel up and down threw the
+    // rows left and right. Only the remote's own arrows end pointer mode.
+    if (!follow || pointer_active()) targetX = goalX[r];
     if (targetX < 0.0f) targetX = 0.0f;
     goalX[r] = targetX;
     scrollX[r] = anim_spring2_reduced(&velX[r], scrollX[r], targetX, dt,
@@ -1834,6 +1911,17 @@ static void drawHistory(void) {
                   b.y - b.h * (scale - 1.0f) * 0.5f,
                   b.w * scale, b.h * scale };
     float radius = 0.5f;                       // border-radius 999
+    // THE HOLD, on the focused chip (or the one whose menu is open): it presses
+    // in, glows when the menu opens, and the sweep runs round a ring just
+    // OUTSIDE it — the focused chip is white, so a white sweep on its own edge
+    // would not show.
+    int held = (menuChip == i) ||
+               (menuChip < 0 && panel == PANEL_HIST &&
+                chipRow[i] == focusHist.row && chipColumn[i] == focusHist.column);
+    if (held) {
+      r = hold_card(&chipHold, r);
+      hold_glow(&chipHold, r, r.h * 0.5f);
+    }
     float luma = anim_blend(1.0f, 0.063f, f);  // #fff ink -> #10151f on white
     float icx = r.x + NV_SEARCH_CHIP_PADX + NV_SEARCH_CHIP_BORDER;
     gfx_color(r, radius, anim_blend(0.133f, 1.0f, f), anim_blend(0.133f, 1.0f, f),
@@ -1848,6 +1936,13 @@ static void drawHistory(void) {
       TxtLine l = txt_line(TXT_CALLOUT, hist[i], tom, tom, tom, 255);
       txt_draw(l, icx + NV_SEARCH_CHIP_ICON + NV_SEARCH_CHIP_ICOGAP,
                r.y + (r.h - (float)l.h) * 0.5f); }
+    if (held) {
+      const float gap = 6.0f, band = 4.0f + NV_HOLD_RING_GROW * hold_grow(&chipHold);
+      GfxRect o = { r.x - gap - band, r.y - gap - band,
+                    r.w + 2.0f * (gap + band), r.h + 2.0f * (gap + band) };
+      hold_sweep_inset(&chipHold, o, band / o.h, 0.5f, 1.0f);
+      hold_track(&chipHold, r, r.h * 0.5f);
+    }
   }
 }
 

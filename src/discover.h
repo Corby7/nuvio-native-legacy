@@ -72,6 +72,12 @@ int disc_decls_copy(DiscDecl *out, int max);
 // Call it when the addon list changes — the account's list arrives from the sync
 // long after the first build, which ran with no addons at all.
 void disc_rebuild(void);
+
+// An adult title, for Settings' "Adult content": "XXX" as a word in the title,
+// an adult type of an addon's own ("Porn"), or an "Adult"/"Porn" genre. `genres`
+// is the first element of a Stremio `genres` array (js_array), or NULL.
+int disc_looks_adult(const char *title, const char *kind, const char *genres,
+                     const char *genresEnd);
 // 1 when no build is running and none is waiting: the home's rows are final
 // for now. The profile picker holds its spinner until this and the sync agree.
 int  disc_idle(void);
@@ -166,6 +172,9 @@ const char *disc_search_target_addon(int target);    // "Cinemeta", "Xperience"
 // be drawn and could do nothing, which is worse than not drawing it.
 const char *disc_search_target_base(int target);
 const char *disc_search_target_kind(int target);   // "movie" | "series"
+// The type the target's results are stored with ("series" for an anime series
+// search); disc_search_target_kind is the heading they go under ("anime").
+const char *disc_search_target_item_kind(int target);
 const char *disc_search_target_id(int target);
 int  disc_search_target_n(int target, const char *term);
 int  disc_search_target_item(int target, int i, CatItem *dst);

@@ -150,6 +150,9 @@ int   settings_labels_poster(void);     // posterLabelsEnabled
 int   settings_name_addon(void);         // catalogAddonNameEnabled
 int   settings_suffix_kind(void);        // catalogTypeSuffixEnabled
 int   settings_hide_unreleased(void);   // hideUnreleasedContent
+// Local. 1 = adult addons (manifest `behaviorHints.adult`) and adult titles
+// show; 0 = they are left out of rows, search, sources and cast pages.
+int   settings_adult_content(void);
 int   settings_date_full(void);      // showFullReleaseDate
 // homeImdbRatingsVisibility: 0 SHOW_ALL, 1 HIDE_ALL
 int   settings_scores_home(void);

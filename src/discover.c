@@ -12,9 +12,12 @@
 #include "traktlists.h"
 #include "watchedep.h"
 #include "data.h"
+#include "extid.h"
 #include "profiles.h"
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <pthread.h>
 #include <time.h>
@@ -339,7 +342,12 @@ static int readSearch(const char *kind, const char *term, CatItem *output,
 //
 // Before, only Cinemeta was queried, and that is what the owner saw as "it isn't
 // searching all the catalogues" — because it genuinely was not.
-#define SEARCH_TARGETS  16
+// 24 AND NOT 16. AIOMetadata's 6 search catalogues (films, series, two anime,
+// two people) plus the adult addon's 5 in each of its two parts made exactly 16
+// (2026-12-14): full, so "More on Cinemeta" (which needs 2 free) was never
+// offered, and one more catalogue would have been dropped without a word. Each
+// slot holds SEARCH_PER_TARGET CatItems (~9.5 KB each), touched only when used.
+#define SEARCH_TARGETS  24
 #define SEARCH_PER_TARGET 12          // one row per target, 12 fit on screen
 // How many targets in flight at once. ALL of them, in practice: at 3, the fourth
 // catalogue waited for the first answer before it was even asked, and an addon
@@ -347,12 +355,31 @@ static int readSearch(const char *kind, const char *term, CatItem *output,
 #define SEARCH_THREADS    8
 
 typedef struct {
-  char base[300];
-  char kind[8];
+  char base[ADDON_URL_MAX];   // was 300: an addon with its config in the URL lost it
+  // The catalogue's type AS THE ADDON DECLARES IT, for the request URL:
+  // "anime.series" is 12 characters, and 8 cut it to "anime.s" in the request
+  // and in the heading. What the results become is itemKindOf(kind).
+  char kind[24];
   char id[96];
   char title[96];
   char addon[64];
 } TargetSearch;
+
+// The type a search catalogue's results are stored with. AIOMetadata's anime
+// searches are typed "anime.series" / "anime.movie"; their results are series and
+// films like any other, and the detail page, the episode list and the source
+// request all know those two. Any other type stays itself ("Porn").
+static const char *itemKindOf(const char *kind) {
+  if (!strcmp(kind, "anime.series")) return "series";
+  if (!strcmp(kind, "anime.movie"))  return "movie";
+  return kind;
+}
+
+// The Search heading a catalogue's results go under: both anime searches share
+// one "Anime" row.
+static const char *groupOf(const char *kind) {
+  return strncmp(kind, "anime.", 6) ? kind : "anime";
+}
 
 static TargetSearch targets[SEARCH_TARGETS];
 static int       nTargets;
@@ -582,7 +609,7 @@ void disc_target_search(const char *base, const char *kind, const char *id,
 // Queries ONE target. Returns how many items it read.
 static int queryTarget(const TargetSearch *a, const char *term,
                          CatItem *output, int max) {
-  char url[600], esc[300];
+  char url[ADDON_REQ_MAX], esc[300];
   char *body;
   const char *p;
   int n = 0;
@@ -603,7 +630,7 @@ static int queryTarget(const TargetSearch *a, const char *term,
   p = js_array(body, NULL, "metas");
   while (p && n < max) {
     const char *f = js_end(p);
-    if (ofMeta(p, f, a->kind, &output[n])) n++;
+    if (ofMeta(p, f, itemKindOf(a->kind), &output[n])) n++;
     p = js_next(f);
   }
   free(body);
@@ -727,7 +754,8 @@ static void fetchPopularity(const char *term) {
       js_text(p, f, "qid", qid, sizeof qid);
       if (js_text(p, f, "id", got[n].id, sizeof got[n].id) &&
           !strncmp(got[n].id, "tt", 2) && imdbKind(qid, got[n].kind, sizeof got[n].kind) &&
-          js_text(p, f, "l", got[n].title, sizeof got[n].title)) {
+          js_text(p, f, "l", got[n].title, sizeof got[n].title) &&
+          (settings_adult_content() || !disc_looks_adult(got[n].title, NULL, NULL, NULL))) {
         got[n].rank = rank > 0.0 ? (int)rank : 0;
         got[n].year = (int)js_num(p, f, "y", 0.0);
         n++;
@@ -887,7 +915,10 @@ const char *disc_search_target_base(int target) {
   return (target >= 0 && target < nTargets) ? targets[target].base : "";
 }
 const char *disc_search_target_kind(int target) {
-  return (target >= 0 && target < nTargets) ? targets[target].kind : "";
+  return (target >= 0 && target < nTargets) ? groupOf(targets[target].kind) : "";
+}
+const char *disc_search_target_item_kind(int target) {
+  return (target >= 0 && target < nTargets) ? itemKindOf(targets[target].kind) : "";
 }
 const char *disc_search_target_id(int target) {
   return (target >= 0 && target < nTargets) ? targets[target].id : "";
@@ -939,12 +970,59 @@ int disc_searching(void) {
   return v;
 }
 
+// "XXX" as a word of its own, in capitals: how adult releases and parodies are
+// titled ("This Ain't Game of Thrones XXX"). Capitals only, so the film "xXx"
+// and its sequel are not caught.
+static int titleAdult(const char *t) {
+  const char *p;
+  for (p = t; (p = strstr(p, "XXX")) != NULL; p += 3) {
+    int before = p == t || !isalnum((unsigned char)p[-1]);
+    int after = !isalnum((unsigned char)p[3]);
+    if (before && after) return 1;
+  }
+  return 0;
+}
+
+// An adult title, for Settings' "Adult content". Nothing marks these reliably
+// across addons: Cinemeta puts "Adult" in `genres` (only on /meta, its search
+// results carry no genres), an adult addon has types of its own ("Porn"), and
+// the title itself is the one sign every source shares.
+int disc_looks_adult(const char *title, const char *kind, const char *genres,
+                     const char *genresEnd) {
+  if (title && titleAdult(title)) return 1;
+  if (kind && (!strcasecmp(kind, "porn") || !strcasecmp(kind, "adult") ||
+               !strcasecmp(kind, "xxx"))) return 1;
+  if (genres && *genres == '"') {
+    const char *g = genres;
+    while (g && *g == '"' && (!genresEnd || g < genresEnd)) {
+      const char *e = strchr(g + 1, '"');
+      size_t n;
+      if (!e) break;
+      n = (size_t)(e - g - 1);
+      if ((n == 5 && !strncasecmp(g + 1, "Adult", 5)) ||
+          (n == 4 && !strncasecmp(g + 1, "Porn", 4))) return 1;
+      g = e + 1;
+      while (*g == ' ') g++;
+      if (*g != ',') break;
+      g++;
+      while (*g == ' ') g++;
+    }
+  }
+  return 0;
+}
+
 // A catalogue item built from a Stremio meta. Returns 1 if it was usable (it needs
 // a name and some art).
 static int ofMeta(const char *start, const char *end, const char *kind, CatItem *d) {
   char v[900];
   memset(d, 0, sizeof *d);
   if (!js_text(start, end, "name", d->title, sizeof d->title)) return 0;
+  // Every catalogue, search and on-demand title comes through here, so this one
+  // check keeps adult titles out of all of them while the setting is off.
+  if (!settings_adult_content()) {
+    const char *g = js_array(start, end, "genres");
+    if (disc_looks_adult(d->title, kind, g, end)) return 0;
+  }
   // The poster is the only mandatory one: without it the card is a grey rectangle.
   if (!js_text(start, end, "poster", d->poster, sizeof d->poster)) return 0;
   js_text(start, end, "background", d->backdrop, sizeof d->backdrop);
@@ -956,8 +1034,20 @@ static int ofMeta(const char *start, const char *end, const char *kind, CatItem 
   cat_backdrop_shrink(d->backdrop, sizeof d->backdrop, CAT_BACKDROP_HERO_W);
   if (!d->backdrop[0]) snprintf(d->backdrop, sizeof d->backdrop, "%s", d->poster);
 
-  if (!js_text(start, end, "imdb_id", d->imdb, sizeof d->imdb))
-    js_text(start, end, "id", d->imdb, sizeof d->imdb);
+  if (!js_text(start, end, "imdb_id", d->imdb, sizeof d->imdb)) {
+    // An addon's own id can be far longer than the field (see extid.h): read it
+    // whole and keep a handle, rather than cutting it to 23 characters.
+    char full[1200];
+    if (js_text(start, end, "id", full, sizeof full)) {
+      // A SERIES whose id has a colon of its own ("kitsu:48105") is kept behind
+      // a handle even though it fits: its episodes are "<id>:<s>:<e>" all over
+      // the app, cut back at the first colon (extid.h, extid_handle).
+      if (!strcmp(kind, "series") && strncmp(full, "tt", 2) && strchr(full, ':'))
+        extid_handle(full, d->imdb, sizeof d->imdb);
+      else
+        extid_store(full, d->imdb, sizeof d->imdb);
+    }
+  }
   snprintf(d->kind, sizeof d->kind, "%s", kind);
 
   { // genre: "Movie · Action · Drama"
@@ -1024,7 +1114,7 @@ static int ofMeta(const char *start, const char *end, const char *kind, CatItem 
 // Reads a catalogue (movie|series) from an addon and appends to the array.
 static int readCatalog(const char *base, const char *kind, const char *id,
                        CatItem *output, int max, int count) {
-  char url[900];
+  char url[ADDON_REQ_MAX];
   char *body;
   const char *p;
   int n = 0;
@@ -1325,7 +1415,7 @@ static void manifestSavedName(const char *url, char *dst, size_t size) {
 
 // Le <base>/manifest.json e acrescenta os catalogos declarados.
 static int readManifest(const char *base, Decl *output, int max) {
-  char url[900], addonId[96] = "", name[96], kind[8], id[96];
+  char url[ADDON_REQ_MAX], addonId[96] = "", name[96], kind[24], id[96];
   char host[128];
   char *body;
   const char *p, *end;
@@ -1362,6 +1452,17 @@ static int readManifest(const char *base, Decl *output, int max) {
   // base and an id meet, and it is how the owner's collection sources — which
   // reference catalogues by addonId — find the address to fetch from.
   addons_note_id(base, addonId);
+  // And what it answers for, so a title is only asked of the addons that can
+  // know it (addons.h, addons_note_manifest).
+  addons_note_manifest(base, body);
+  // An adult addon with Settings' "Adult content" off contributes nothing: no
+  // rows, no search target, no genres.
+  if (addons_adult_base(base) && !settings_adult_content()) {
+    printf("[disc] manifest %s: adult addon, left out (Adult content is off)\n", host);
+    fflush(stdout);
+    free(body);
+    return 0;
+  }
   p = js_array(body, end, "catalogs");
   // No `n < max` in the condition: the row array may fill up, but the sweep carries
   // on to the end of the manifest because the SEARCH catalogues tend to be at the
@@ -1394,7 +1495,21 @@ static int readManifest(const char *base, Decl *output, int max) {
           const char *sc = strstr(ex, "\"search\"");
           if (sc && sc < f) d->searchable = 1;
         }
-        if (strcmp(kind, "movie") && strcmp(kind, "series")) d->searchable = 0;
+        // An ADULT addon's own type is searched too ("Porn"): its results open
+        // like any other title now that the id and the type reach the addon
+        // intact, and Search heads them with the type's name. Only an adult
+        // addon's: opening it to every addon let AIOMetadata's "anime.movie"
+        // search in, cut by `kind[8]` to "anime.m" — in the request and as the
+        // results' heading — and its "other" AI search with it.
+        // Films, series and ANIME (AIOMetadata's "anime.series"/"anime.movie",
+        // whose results are stored as series and films: itemKindOf). An ADULT
+        // addon's own type is searched too ("Porn"). Anything else stays out —
+        // "other" (an AI search), "collection", channels, events — and so does a
+        // type too long for `kind`, which would be cut in the request.
+        if (strcmp(kind, "movie") && strcmp(kind, "series") &&
+            strcmp(kind, "anime.series") && strcmp(kind, "anime.movie") &&
+            (!addons_adult_base(base) || strlen(kind) + 1 >= sizeof kind))
+          d->searchable = 0;
         // GENRES, from the same `extra` block and while it is still in hand.
         // The shape is `[{"name":"genre","options":["Action",...]}, ...]`, so
         // walk the entries and take the options of the one that says genre.
@@ -3176,7 +3291,7 @@ static void *fetchEps(void *u) {
   const CatItem *orig = cat_item(targetItem);
   CatItem base;
   const CatItem *it;
-  char url[600], *body = NULL;
+  char url[2000], *body = NULL;
   char series[24];
   (void)u;
   if (!orig || !orig->imdb[0]) { threadEpAlive = 0; return NULL; }
@@ -3191,8 +3306,22 @@ static void *fetchEps(void *u) {
     snprintf(series, sizeof series, "%s", it->imdb);
     dp = strchr(series, ':');
     if (dp) *(char *)dp = 0;
-    snprintf(url, sizeof url, "%s/meta/%s/%s.json", CINEMETA,
-             isMovie ? "movie" : "series", series); }
+    // Cinemeta only knows IMDb ids. Anything else — an addon's own catalogue
+    // ("kitsu:", "porndb:", a long "jstrm:" behind its handle) — is asked of the
+    // addon that declares meta for it, with the title's own type; Cinemeta would
+    // answer it with an empty page.
+    if (strncmp(series, "tt", 2)) {
+      const char *mb = addons_meta_base(it->kind, it->imdb);
+      char full[1200];
+      if (!*mb) {
+        printf("[disc] %s: no addon serves meta for it\n", it->title);
+        threadEpAlive = 0; return NULL;
+      }
+      extid_expand(it->imdb, full, sizeof full);
+      snprintf(url, sizeof url, "%s/meta/%s/%s.json", mb, it->kind, full);
+    } else
+      snprintf(url, sizeof url, "%s/meta/%s/%s.json", CINEMETA,
+               isMovie ? "movie" : "series", series); }
 
   // ONE Cinemeta response carries ALL the seasons, and this used to download it
   // again on every season pill — hundreds of kilobytes per press on a long series.
@@ -3201,6 +3330,23 @@ static void *fetchEps(void *u) {
   mark("episodes: meta");
   body = net_download_cached(url, 25, DISC_META_TTL_S);
   if (!body) { threadEpAlive = 0; return NULL; }
+  // A title behind a handle: each episode is asked for by the addon's OWN id
+  // for it (Kitsu's "kitsu:48105:3" has no season), noted before the list
+  // goes on screen so the first Play already has it.
+  if (!isMovie && extid_is_handle(it->imdb)) {
+    const char *v = js_array(body, NULL, "videos");
+    int noted = 0;
+    for (; v; v = js_next(js_end(v))) {
+      const char *fv = js_end(v);
+      char vid[300];
+      int se = (int)js_num(v, fv, "season", -1), ep = (int)js_num(v, fv, "episode", -1);
+      if (se >= 0 && ep > 0 && js_text(v, fv, "id", vid, sizeof vid)) {
+        extid_note_video(it->imdb, se, ep, vid);
+        noted++;
+      }
+    }
+    printf("[disc] %s: %d episode id(s) from the addon\n", it->title, noted);
+  }
   if (!isMovie && stillTarget(targetItem, it->imdb))
     publishEpisodes(body, targetItem, it->title);
   // The SAME response carries the cast, the directing and the season list. Fetching
@@ -3361,7 +3507,7 @@ static pthread_mutex_t seeallLock = PTHREAD_MUTEX_INITIALIZER;
 static void *threadSeeAll(void *u) {
   (void)u;
   for (;;) {
-  char url[1600], base[600], type[8], id[96], genre[96], encoded[290], term[256], esc[800], *body;
+  char url[ADDON_REQ_MAX], base[ADDON_URL_MAX], type[8], id[96], genre[96], encoded[290], term[256], esc[800], *body;
   int raw=0, skip, cap;unsigned generation;
   pthread_mutex_lock(&seeallLock);
   skip=seeallPage;generation=seeallGeneration;
@@ -3517,7 +3663,7 @@ static void rowEnd(const char *key) {
 }
 
 static void *threadRow(void *u) {
-  char url[1600], base[600], type[8], id[96];
+  char url[ADDON_REQ_MAX], base[ADDON_URL_MAX], type[8], id[96];
   char *body;
   const char *p;
   int skip, raw = 0, got = 0, valid;

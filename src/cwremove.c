@@ -6,6 +6,7 @@
 #include "home.h"
 #include "acclib.h"
 #include "watchedep.h"
+#include "addonevent.h"
 #include <stdlib.h>
 #include <SDL2/SDL.h>
 #include <pthread.h>
@@ -192,6 +193,7 @@ int cw_episode_watched(int index_) {
   snprintf(w, sizeof w, "%.*s", (int)strcspn(ci->imdb, ":"), ci->imdb);
   s = ci->season; e = ci->episode;
   watchedep_set(w, s, e, 1);
+  aev_library_episode(AEV_LIBRARY_WATCHED, w, s, e);
   // A CARD IN PROGRESS has its line in progress.txt, at the position it stopped:
   // left there, the next build would put the same episode straight back. It is
   // written as finished, at its own duration — this device's doing, now — and

@@ -81,7 +81,7 @@ typedef struct {
   // survive a republication of the catalogue — discovery publishes on every row
   // that lands — or a stack the owner opened would fold itself shut behind them.
   int stackOpen;
-  char base[600], catId[96];
+  char base[ADDON_URL_MAX], catId[96];
   // The CATALOGUE's "movie" | "series". The `kind` above is the card's shape
   // (portrait/landscape), which is a different thing — you cannot deduce one from
   // the other.

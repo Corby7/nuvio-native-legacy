@@ -30,3 +30,6 @@ deploy/app/art/collections/
 # Screenshots taken while comparing against NuvioWeb. Dev-only, never shipped.
 .macref/
 .webref/
+
+# macOS Finder metadata
+.DS_Store

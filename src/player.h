@@ -75,6 +75,9 @@ void player_draw(Uint32 now);
 void player_draw_subtitle_over(void);
 int  player_wants_exit(void);  // 1 as soon as Back was pressed
 void player_shutdown(void);
+// A source picked in the sheet while playing: saves the resume point as it is,
+// never as watched, and sends Trakt nothing (player.c, switchingSource).
+void player_shutdown_source(void);
 // THE HANDOFF FROM THE TITLE SCREEN. Called right after player_open when Play/Resume
 // was pressed there: the player's entrance then crossfades over the page instead of
 // rising out of black, and the title's logo flies from `from` (the rect the detail

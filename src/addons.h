@@ -25,7 +25,17 @@ int  addons_load(const char *dirArt);
 // the wrong profile, a mishandled 401 or an outage — and none of those is "the
 // user removed all their addons". Replacing with empty would leave the person
 // with no source at all and no idea why.
-typedef struct { char name[64]; char url[600]; int active; } AddonRemote;
+// HOW LONG AN ADDON'S ADDRESS MAY BE. Addons that keep their whole configuration
+// in the URL run long: MEASURED 2026-12-14, the two parts of an adult addon at
+// 1714 and 704 bytes (base64 JSON with a TorBox key, site lists and catalogue
+// choices). At 600 both were cut short in silence — js_text truncates and still
+// reports success — and the addon then answered with its default settings: no
+// TorBox key, so no TorBox links. Every buffer that holds an addon's base, or a
+// request built on one, is sized from these two.
+#define ADDON_URL_MAX 2048
+#define ADDON_REQ_MAX (ADDON_URL_MAX + 2048)   // base + type + a long id + extra
+
+typedef struct { char name[64]; char url[ADDON_URL_MAX]; int active; } AddonRemote;
 int  addons_set_list(const AddonRemote *list, int n);
 
 // 1 if the last addons_set_list actually CHANGED the list. Reads and clears.
@@ -63,6 +73,32 @@ void addons_note_id(const char *base, const char *id);
 
 // The base URL of the addon with this id, or "" when it is not installed.
 const char *addons_base_for_id(const char *id);
+
+// WHAT AN ADDON ANSWERS FOR, from its manifest's `resources`, `types` and
+// `idPrefixes` (the Stremio rules: a resource may be a bare name, which inherits
+// the manifest's types/prefixes, or an object with its own). `body` is the
+// manifest readManifest just downloaded.
+//
+// Until this was read every addon was asked about every title: AIOMetadata, which
+// declares no stream resource, for streams on every opening; Torrentio about ids
+// it cannot know. And an addon of its own ids (`porndb:`, `jstrm:`, type `Porn`)
+// was asked about IMDb titles only, as type movie — never the way it answers.
+// An addon whose manifest has not been read yet is still asked, as before.
+void addons_note_manifest(const char *base, const char *body);
+
+// The first addon that serves `/meta/<kind>/<id>` for this id, for titles that
+// are not IMDb ones and so are unknown to Cinemeta. "" when none does.
+const char *addons_meta_base(const char *kind, const char *id);
+
+// 1 when the addon at this base declares itself adult (`behaviorHints.adult`).
+// Known once its manifest has been read; readManifest skips its catalogues while
+// Settings' "Adult content" is off, and the stream/meta/subtitle requests skip it.
+int addons_adult_base(const char *base);
+// 1 when addon `i` declared the Stremio event resource `resource` ("player" or
+// "library") for this type and id (addonevent.h). An addon whose manifest has
+// not been read declares nothing.
+int  addons_event_accepts(int i, const char *resource, const char *kind,
+                          const char *id);
 int  addons_has_catalog(int i);  // 1 quando o addon fornece catalogo
 
 // Fires the fetch for `imdb`'s sources ("tt1234567", or "tt1234567:1:2" for an
