@@ -31,6 +31,7 @@
 #include "extid.h"
 #include "video.h"
 #include "tracks.h"
+#include "lang.h"
 #include "gfx.h"
 #include "text.h"
 #include "tex_cache.h"
@@ -206,7 +207,7 @@ static float seekStepFor(int repeats) {
 // The top one is no longer a band. As a full-width strip it shaded the whole top of
 // the frame for the sake of two short lines in one corner; now it is a pool anchored
 // to that corner and the rest of the top is untouched picture.
-#define PLR_GRADIENT_BOTTOM   600.0f
+#define PLR_GRADIENT_BOTTOM   720.0f
 #define PLR_POOL_W          600.0f
 #define PLR_POOL_H          360.0f
 // #f5f5f5 = --secondary-color, which is what fills the bar in the web app.
@@ -3875,6 +3876,16 @@ static void drawPlayer(Uint32 now) {
     yMetaBase -= ln.h;
     txt_draw_alpha(ln, cx, yMetaBase, a * 0.92f);
     yMetaBase -= PLR_META_GAP;
+  } else if (c && c->meta[0]) {
+    // A film has no episode line; its year and runtime sit there instead, in the
+    // episode code's dimmer voice, so the block has the same shape for both.
+    char fm[64];
+    if (c->age_rating[0]) snprintf(fm, sizeof fm, "%.4s \xc2\xb7 %s", c->meta, c->age_rating);
+    else snprintf(fm, sizeof fm, "%.4s", c->meta);
+    TxtLine lm = txt_line_trim(TXT_PLR_EPCODE, fm, 255, 255, 255, 255, cw * .67f);
+    yMetaBase -= lm.h;
+    txt_draw_alpha(lm, cx, yMetaBase, a * 0.62f);
+    yMetaBase -= PLR_META_GAP;
   }
 
   // THE FILM'S NAME, IN TEXT. Here the player used to prefer the title's LOGO when
@@ -3955,8 +3966,18 @@ static void drawPlayer(Uint32 now) {
         const char *name = button != PLR_PLAY ? NAMES[button]
                          : player_loading() ? "Starting\xe2\x80\xa6"
                          : playing ? "Pause" : "Play";
+        char tipCC[80]; const char *tipState = NULL;
+        if (button == PLR_CC) {
+          const char *code = tracks_external_language();
+          int li = (code && code[0]) ? lang_of(code) : -1;
+          const char *lang = li >= 0 ? lang_name(li) : "";
+          snprintf(tipCC, sizeof tipCC, "\xc2\xb7 %s", lang[0] ? lang : "Off");
+          name = "Subtitles"; tipState = tipCC;
+        }
         TxtLine label = txt_line(TXT_PLR_TIP, name, 255, 255, 255, 255);
-        float lx = x0 + slot * step - label.w * 0.5f;
+        TxtLine lstate = tipState ? txt_line_trim(TXT_PLR_TIP, tipState, 255, 255, 255, 255, 260.0f) : (TxtLine){0};
+        float tg = lstate.tex ? 8.0f : 0.0f;
+        float lx = x0 + slot * step - (label.w + tg + lstate.w) * 0.5f;
         float ly = cyButtons + PLR_BTN_D * 0.5f + PLR_BTN_TIP + (1.0f - f) * 4.0f;
         // `text-shadow: 0 2px 8px rgba(0,0,0,0.8)`. A blur is not available here,
         // so it is a black copy 2px down at the sheet's own 0.8 — the same way the
@@ -3967,6 +3988,11 @@ static void drawPlayer(Uint32 now) {
         { TxtLine sh = txt_line(TXT_PLR_TIP, name, 0, 0, 0, 255);
           txt_draw_alpha(sh, lx, ly + 2.0f, a * 0.80f * f); }
         txt_draw_alpha(label, lx, ly, a * 0.92f * f);
+        if (lstate.tex) {
+          TxtLine shs = txt_line_trim(TXT_PLR_TIP, tipState, 0, 0, 0, 255, 260.0f);
+          txt_draw_alpha(shs, lx + label.w + tg, ly + 2.0f, a * 0.80f * f);
+          txt_draw_alpha(lstate, lx + label.w + tg, ly, a * 0.60f * f);
+        }
       } }
 
     // --- the time readout, at the right-hand end of the same row -------------
@@ -3990,7 +4016,7 @@ static void drawPlayer(Uint32 now) {
       // The elapsed half reads the TARGET while aiming — the web app's
       // `formatTime(effectiveProgressSeconds)`. The number under your thumb has to
       // be the one you are moving, or the pill is the only feedback you get.
-      fmtTime(t1, sizeof t1, seekActive ? seekPreview : posSeg, 0);
+      fmtTime(t1, sizeof t1, posSeg, 0);
       fmtTime(t2, sizeof t2, durationSeg, 0);
       snprintf(tail, sizeof tail, " / %s", t2);
 
@@ -4012,7 +4038,7 @@ static void drawPlayer(Uint32 now) {
         // Empty at zero, like formatSeekDelta: seeking ten seconds forward and ten
         // back has moved you nowhere, and "+0:00" is a worse answer than silence.
         // The quick seek has its own readout at the side; the pill is the bar's.
-        if (a > 0.005f && pa > 0.004f && rounded != 0) {
+        if (0 && a > 0.005f && pa > 0.004f && rounded != 0) {
           char mag[24];
           fmtTime(mag, sizeof mag, (float)(rounded < 0 ? -rounded : rounded), 0);
           snprintf(pill, sizeof pill, "%s%s",
@@ -4040,6 +4066,24 @@ static void drawPlayer(Uint32 now) {
     // THE HOVER BUBBLE (.player-progress-hover-time): 20px above the bar's middle,
     // near-black at 0.92, radius 8. Centred on the marker but held inside the
     // bar's span, so it never hangs off either end while the marker still does.
+    if (seekActive && durationSeg > 0.0f && a > 0.005f) {
+      char ht[24];
+      float sf = anim_clamp(seekShown / durationSeg, 0.0f, 1.0f);
+      fmtTime(ht, sizeof ht, seekPreview, 0);
+      { char dt[24], mag[24];
+        float delta = seekPreview - posSeg;
+        int rounded = (int)(delta >= 0.0f ? delta + 0.5f : delta - 0.5f);
+        fmtTime(mag, sizeof mag, (float)(rounded < 0 ? -rounded : rounded), 0);
+        snprintf(dt, sizeof dt, "  %s%s", rounded >= 0 ? "+" : "\xe2\x88\x92", mag);
+        TxtLine lh = txt_line(TXT_PLR_TIME, ht, 255, 255, 255, 255);
+        TxtLine ld = txt_line(TXT_PLR_TIME_T, dt, 255, 255, 255, 255);
+        float pw = (float)lh.w + (float)ld.w + 36.0f, ph = (float)lh.h + 16.0f;
+        float px = anim_clamp(cx + cw * sf - pw * 0.5f, cx, cx + cw - pw);
+        GfxRect r = { px, yBar + hRail * 0.5f - 28.0f - ph, pw, ph };
+        gfx_color(r, 10.0f / ph, 10.0f / 255.0f, 12.0f / 255.0f, 16.0f / 255.0f, 0.92f * a);
+        txt_draw_alpha(lh, r.x + 18.0f, r.y + (ph - (float)lh.h) * 0.5f, a);
+        txt_draw_alpha(ld, r.x + 18.0f + lh.w, r.y + (ph - (float)ld.h) * 0.5f, a * 0.60f); }
+    }
     if (hoverA > 0.004f) {
       char ht[24];
       fmtTime(ht, sizeof ht, hoverFrac * durationSeg, 0);
@@ -4086,7 +4130,7 @@ static void drawPlayer(Uint32 now) {
     { TxtLine lh = txt_line(TXT_PG_CLOCK, hora, 255, 255, 255, 255);
       TxtLine lf = txt_line(TXT_PLR_ENDS, end, 255, 255, 255, 255);
       txt_draw_alpha(lh, right - lh.w, yRel, a);
-      txt_draw_alpha(lf, right - lf.w, yRel + lh.h + PLR_META_GAP, a * 0.55f); }
+      txt_draw_alpha(lf, right - lf.w, yRel + lh.h + PLR_META_GAP, a * 0.78f); }
   }
 
   // There used to be an age-rating badge here with the title's GENRE beside it, which
