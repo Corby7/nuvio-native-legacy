@@ -31,6 +31,7 @@
 #include "extid.h"
 #include "video.h"
 #include "tracks.h"
+#include "badges.h"
 #include "lang.h"
 #include "gfx.h"
 #include "text.h"
@@ -1383,6 +1384,34 @@ static int rowSlot(const int *row, int n, int action) {
 // and arrived over three frames, which read as a defect, and the fix at the time
 // was to OWN the staggering with a curve. A single line has nothing to stagger —
 // it rasterises once and is then a cache hit for the rest of the playback.
+// THE PLAYING VERSION AS BADGES: the same art the source list and the title page
+// use (badges.c), built from what the pipeline reports rather than the filename.
+// `player_facts_override` lets the render harness pose a source with no pipeline.
+const char *player_facts_override = NULL;
+static uint64_t playingBadges(void) {
+  char f[64] = "";
+  if (player_facts_override) return badges_detect(player_facts_override);
+  if (!player_has_video()) return 0;
+  if (video_width() >= 3840)      strcat(f, "2160p ");
+  else if (video_width() >= 1920) strcat(f, "1080p ");
+  else if (video_width() >= 1280) strcat(f, "720p ");
+  if (video_has_dolby_vision())               strcat(f, "dv ");
+  else if (!strcasecmp(video_hdr(), "HDR10")) strcat(f, "hdr10 ");
+  if (video_has_atmos())                      strcat(f, "atmos");
+  return badges_detect(f);
+}
+
+// After the meta line: a dim "·" and the badges, centred on the line, tinted to the
+// line's grey so the title stays the brightest thing in the block.
+static void drawLineBadges(float x, float y, float lineH, float maxW, float a) {
+  uint64_t mask = playingBadges();
+  if (!mask) return;
+  TxtLine dot = txt_line(TXT_PLR_EPCODE, "\xc2\xb7", 255, 255, 255, 255);
+  float bh = 36.0f;
+  txt_draw_alpha(dot, x + 12.0f, y, a * 0.55f);
+  badges_draw(mask, x + 12.0f + dot.w + 12.0f, y + (lineH - bh) * 0.5f, maxW, bh, a * 0.78f);
+}
+
 static int streamFacts(char *dst, size_t n) {
   const char *f[3];
   int nf = 0;
@@ -2524,6 +2553,9 @@ static void iconAspect(float cx, float cy, float a, float luma) {
 // that both appears and grows reads as two cues for one event.
 static void buttonCircle(float cx, float cy, float f, float a) {
   GfxRect r = { cx - PLR_BTN_D * 0.5f, cy - PLR_BTN_D * 0.5f, PLR_BTN_D, PLR_BTN_D };
+  // A faint disc behind every button, so the row reads as one set of controls over a
+  // bright frame and the focused white disc is the lit version of the same shape.
+  if (f < 0.996f) gfx_color(r, 0.5f, 1.0f, 1.0f, 1.0f, 0.12f * (1.0f - f) * a);
   if (f > 0.004f) gfx_color(r, 0.5f, 1.0f, 1.0f, 1.0f, f * a);
 }
 
@@ -3796,7 +3828,7 @@ static void drawPlayer(Uint32 now) {
     // focus, so the resting bar stays a hairline and the knob is what says the bar
     // is now the thing LEFT and RIGHT are driving. Centred on the track's middle,
     // which moves as the track grows.
-    { float d = PLR_RAIL_KNOB * fBar;
+    { float d = 18.0f + (PLR_RAIL_KNOB - 18.0f) * fBar;
       if (d > 0.5f)
         gfx_color((GfxRect){ cx + fwid - d * 0.5f, yBar + hRail * 0.5f - d * 0.5f, d, d },
                   0.5f, sr, sg, sb, ab); } }
@@ -3839,7 +3871,7 @@ static void drawPlayer(Uint32 now) {
     // over a source that had not opened yet. Not while the next-episode card is
     // up either, nor the skip button: both sit in that same corner, and the raised
     // skip button's base lands right on this line.
-    if (player_has_video() && !cardPresent() && streamFacts(facts, sizeof facts) > 0) {
+    if (player_has_video() && !cardPresent() && !playingBadges() && streamFacts(facts, sizeof facts) > 0) {
       TxtLine lf = txt_line_trim(TXT_PLR_META3, facts, 255, 255, 255, 255, cw * .30f);
       // 0.72, not the sheet's 0.50: this is the line the owner reads to know
       // whether they got the good version, and at half white it was too faint.
@@ -3868,6 +3900,7 @@ static void drawPlayer(Uint32 now) {
       yMetaBase -= h;
       txt_draw_alpha(lc, cx, yMetaBase, a * 0.55f);
       if (ln.tex) txt_draw_alpha(ln, cx + lc.w + gap, yMetaBase, a * 0.92f);
+      drawLineBadges(cx + lc.w + gap + ln.w, yMetaBase, h, cw * 0.3f, a);
       yMetaBase -= PLR_META_GAP; }
   } else if (trailerMode) {
     // The trailer's own name where a series puts its episode, in the same voice.
@@ -3885,6 +3918,7 @@ static void drawPlayer(Uint32 now) {
     TxtLine lm = txt_line_trim(TXT_PLR_EPCODE, fm, 255, 255, 255, 255, cw * .67f);
     yMetaBase -= lm.h;
     txt_draw_alpha(lm, cx, yMetaBase, a * 0.62f);
+    drawLineBadges(cx + lm.w, yMetaBase, lm.h, cw * 0.4f, a);
     yMetaBase -= PLR_META_GAP;
   }
 
@@ -3903,6 +3937,8 @@ static void drawPlayer(Uint32 now) {
                                   cw * 0.62f);
     hTitle = (float)lt.h;
     yTitle = yMetaBase - hTitle;
+    { TxtLine sh = txt_line_trim(TXT_PLR_TITLE, name, 0, 0, 0, 255, cw * 0.62f);
+      txt_draw_alpha(sh, cx, yTitle + 3.0f, a * 0.45f); }
     txt_draw_alpha(lt, cx, yTitle, a); }
 
   // --- the BUTTON row: the device's transport ------------------------------
@@ -4059,6 +4095,10 @@ static void drawPlayer(Uint32 now) {
       lt = txt_line(TXT_PLR_TIME_T, tail, 255, 255, 255, 255);
       ty = cyButtons - (float)le.h * 0.5f;
       ty += (yBar - PLR_QUICK_TIME_GAP - (float)le.h - ty) * (1.0f - full);
+      { TxtLine st = txt_line(TXT_PLR_TIME_T, tail, 0, 0, 0, 255);
+        TxtLine se = txt_line(TXT_PLR_TIME, t1, 0, 0, 0, 255);
+        txt_draw_alpha(st, right - lt.w, ty + 2.0f, ab * 0.40f);
+        txt_draw_alpha(se, right - lt.w - le.w, ty + 2.0f, ab * 0.40f); }
       txt_draw_alpha(lt, right - lt.w,        ty, ab * 0.60f);
       txt_draw_alpha(le, right - lt.w - le.w, ty, ab * 0.96f);
     }
