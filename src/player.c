@@ -31,6 +31,7 @@
 #include "extid.h"
 #include "video.h"
 #include "tracks.h"
+#include "lang.h"
 #include "gfx.h"
 #include "text.h"
 #include "tex_cache.h"
@@ -206,7 +207,7 @@ static float seekStepFor(int repeats) {
 // The top one is no longer a band. As a full-width strip it shaded the whole top of
 // the frame for the sake of two short lines in one corner; now it is a pool anchored
 // to that corner and the rest of the top is untouched picture.
-#define PLR_GRADIENT_BOTTOM   600.0f
+#define PLR_GRADIENT_BOTTOM   720.0f
 #define PLR_POOL_W          600.0f
 #define PLR_POOL_H          360.0f
 // #f5f5f5 = --secondary-color, which is what fills the bar in the web app.
@@ -262,7 +263,13 @@ static float seekStepFor(int repeats) {
 // DETAILS closes the row: it leaves the player, so it is the one action that
 // ends what the others adjust, and it sits where the hand reaches it last.
 enum { PLR_PLAY, PLR_NEXT, PLR_CC, PLR_AUDIO, PLR_EPISODES,
-       PLR_SOURCES, PLR_ASPECT, PLR_STATS, PLR_DETAILS, PLR_NBTNS };
+       PLR_SOURCES, PLR_ASPECT, PLR_STATS, PLR_DETAILS, PLR_MORE, PLR_NBTNS };
+// MORE folds the three buttons reached for least (aspect, stats, details) behind
+// one "..." at the end of the row. OK on it opens them in its place, with the puck
+// on the first; Back, or the controls going away, folds them up again.
+static int   moreOpen = 0;
+static float moreAnim = 0.0f;   // 0..1 over PLR_MORE_S once it unfolds
+#define PLR_MORE_S 0.32f
 
 static int   is_open = 0, exiting = 0, requestedExit = 0;
 static int   idx = 0;
@@ -1032,7 +1039,7 @@ static void openSession(int indexCatalog, const char *url) {
   reportReset();
   skipElapsed = 0; skipChunkEnd = 0; skipAutoHidden = 0; rolledMs = 0; rolledOnce = 0;
   resumeApplied=0;
-  button = PLR_PLAY;
+  button = PLR_PLAY; moreOpen = 0;
   memset(focusB, 0, sizeof focusB);
   posSeg = 0.0f;
   lastInput = openedAt = SDL_GetTicks();
@@ -1349,6 +1356,7 @@ static int rowButtons(int *out) {
   out[n++] = PLR_AUDIO;
   if (epT > 0) out[n++] = PLR_EPISODES;
   if (!trailerMode) out[n++] = PLR_SOURCES;
+  if (!moreOpen) { out[n++] = PLR_MORE; return n; }
   out[n++] = PLR_ASPECT;
   out[n++] = PLR_STATS;
   if (!trailerMode) out[n++] = PLR_DETAILS;
@@ -1361,6 +1369,16 @@ static int rowButtons(int *out) {
 static int rowSlot(const int *row, int n, int action) {
   for (int i = 0; i < n; i++) if (row[i] == action) return i;
   return -1;
+}
+
+static int inMore(int act) {
+  return act == PLR_ASPECT || act == PLR_STATS || act == PLR_DETAILS;
+}
+// Folds the extra buttons away; a puck that was on one of them lands on "...".
+static void collapseMore(void) {
+  if (!moreOpen) return;
+  moreOpen = 0;
+  if (inMore(button)) { focusB[PLR_MORE] = focusB[button]; button = PLR_MORE; }
 }
 
 // THE STREAM'S OWN FACTS, as ONE line: "4K · Dolby Vision · Dolby Atmos".
@@ -1839,6 +1857,10 @@ void player_event(const SDL_Event *e) {
 
   if (k == SDLK_ESCAPE || k == SDLK_AC_BACK || k == SDLK_BACKSPACE ||
       k == SDLK_DELETE) {
+    // Back on an unfolded "more" folds it before it leaves the player.
+    if (visible && moreOpen && !barFocus && !cardFocus) {
+      collapseMore(); wake(); return;
+    }
     // BACK IS "NOT NOW" while the Up next tile is up — the tile has no pill for
     // it — and only the next Back leaves the player.
     if (nextCardUp()) {
@@ -1915,6 +1937,9 @@ void player_event(const SDL_Event *e) {
                        if (p) { reqNextT = p->season; reqNextE = p->episode; } }
                      break;
       case PLR_ASPECT: player_aspect_cycle(); break;
+      // The puck hands over in place: same slot, so it must not dip and refill.
+      case PLR_MORE:   moreOpen = 1; moreAnim = 0.0f; button = PLR_ASPECT;
+                       focusB[PLR_ASPECT] = focusB[PLR_MORE]; break;
       // CC and AUDIO open the SAME sheet, but on different columns: pressing
       // "subtitles" and landing on audio made the two buttons look like one.
       case PLR_CC:      reqTracks = 2;     break;   // 2 = the subtitle column
@@ -2374,6 +2399,8 @@ void player_update(float dt, Uint32 now) {
   // a still frame with no clue that it was they who paused.
   if (visible && playing && !player_loading() && !episodes_is_open() &&
       !stream_sheet_is_open() && !tracks_is_open() && msSince(now, lastInput) > PLR_HIDES_MS) visible = 0;
+  // Once the controls are gone, the row comes back folded.
+  if (!visible && anim < 0.01f) collapseMore();
   if (epT > 0 && !strstr(lineEp, " · ")) player_set_episode(epT, epE);
 
   anim = anim_spring(anim, visible ? 1.0f : 0.0f, dt,
@@ -2389,6 +2416,9 @@ void player_update(float dt, Uint32 now) {
     focusB[i] = anim_spring(focusB[i], target, dt,
                          target > focusB[i] ? NV_SPRING_FOCUS : NV_SPRING_BLUR);
   }
+  // The unfold runs forward only: folding happens with the controls already gone,
+  // or on Back, where the row simply goes back to its short self.
+  moreAnim = moreOpen ? fminf(1.0f, moreAnim + dt / PLR_MORE_S) : 0.0f;
   { float target = (visible && barFocus) ? 1.0f : 0.0f;
     focusBarAnim = anim_spring(focusBarAnim, target, dt,
                          target > focusBarAnim ? NV_SPRING_FOCUS : NV_SPRING_BLUR); }
@@ -2453,6 +2483,15 @@ static void iconFile(float cx, float cy, float a, float luma,
 // PLR_ICON_H * 1.15 = 55, which is the size the ATV port gives the PRIMARY button
 // alone; every other button in the web app is 48, and at 55 the row's five
 // secondaries were each a size larger than the sheet says.
+// "...": three round dots, sized to sit with the 48px glyphs' bold strokes.
+static void iconMore(float cx, float cy, float a, float luma) {
+  const float d = 9.0f, step = 16.0f;
+  for (int i = -1; i <= 1; i++) {
+    GfxRect r = { cx + i * step - d * 0.5f, cy - d * 0.5f, d, d };
+    gfx_color(r, 0.5f, luma, luma, luma, a * 0.94f);
+  }
+}
+
 static void iconPlayPause(float cx, float cy, float a, int pause, float luma) {
   iconFile(cx, cy, a, luma, pause ? "pause" : "play", PLR_ICON_H);
 }
@@ -3852,21 +3891,25 @@ static void drawPlayer(Uint32 now) {
   // the same voice and made the line read as a filename under the title. Split, the
   // code becomes the label and the name is what the eye lands on — the same
   // division the time readout makes between the elapsed time and its " / total".
-  // The spaced "S1 E3" is easier to read at distance than the run-together "S1E3".
+  // "Season 1, Episode 3 Â· The Meadow": spelled out, the code in the line's dim
+  // voice and the name brighter, rather than a bold, run-together "S1E3".
   if (epT > 0) {
-    char code[24];
+    char code[48];
     const char *name = strstr(lineEp, " \xc2\xb7 ");
     name = name ? name + 4 : "";
-    snprintf(code, sizeof code, "S%d E%d", epT, epE);
-    { TxtLine lc = txt_line(TXT_PLR_EPCODE, code, 255, 255, 255, 255);
-      float gap = name[0] ? 16.0f : 0.0f;
+    snprintf(code, sizeof code, "Season %d, Episode %d", epT, epE);
+    { TxtLine lc = txt_line(TXT_PLR_EPNAME, code, 255, 255, 255, 255);
+      TxtLine ld = txt_line(TXT_PLR_EPNAME, "\xc2\xb7", 255, 255, 255, 255);
+      const float gap = 14.0f;
       TxtLine ln = name[0] ? txt_line_trim(TXT_PLR_EPNAME, name, 255, 255, 255, 255,
-                                           cw * .67f - lc.w - gap)
+                                           cw * .67f - lc.w - ld.w - 2.0f * gap)
                            : (TxtLine){ 0 };
-      float h = (float)(lc.h > ln.h ? lc.h : ln.h);
-      yMetaBase -= h;
-      txt_draw_alpha(lc, cx, yMetaBase, a * 0.55f);
-      if (ln.tex) txt_draw_alpha(ln, cx + lc.w + gap, yMetaBase, a * 0.92f);
+      yMetaBase -= lc.h;
+      txt_draw_alpha(lc, cx, yMetaBase, a * 0.62f);
+      if (ln.tex) {
+        txt_draw_alpha(ld, cx + lc.w + gap, yMetaBase, a * 0.40f);
+        txt_draw_alpha(ln, cx + lc.w + ld.w + 2.0f * gap, yMetaBase, a * 0.95f);
+      }
       yMetaBase -= PLR_META_GAP; }
   } else if (trailerMode) {
     // The trailer's own name where a series puts its episode, in the same voice.
@@ -3874,6 +3917,16 @@ static void drawPlayer(Uint32 now) {
                                cw * .67f);
     yMetaBase -= ln.h;
     txt_draw_alpha(ln, cx, yMetaBase, a * 0.92f);
+    yMetaBase -= PLR_META_GAP;
+  } else if (c && c->meta[0]) {
+    // A film has no episode line; its year and runtime sit there instead, in the
+    // episode code's dimmer voice, so the block has the same shape for both.
+    char fm[64];
+    if (c->age_rating[0]) snprintf(fm, sizeof fm, "%.4s \xc2\xb7 %s", c->meta, c->age_rating);
+    else snprintf(fm, sizeof fm, "%.4s", c->meta);
+    TxtLine lm = txt_line_trim(TXT_PLR_EPCODE, fm, 255, 255, 255, 255, cw * .67f);
+    yMetaBase -= lm.h;
+    txt_draw_alpha(lm, cx, yMetaBase, a * 0.62f);
     yMetaBase -= PLR_META_GAP;
   }
 
@@ -3892,6 +3945,8 @@ static void drawPlayer(Uint32 now) {
                                   cw * 0.62f);
     hTitle = (float)lt.h;
     yTitle = yMetaBase - hTitle;
+    { TxtLine sh = txt_line_trim(TXT_PLR_TITLE, name, 0, 0, 0, 255, cw * 0.62f);
+      txt_draw_alpha(sh, cx, yTitle + 3.0f, a * 0.45f); }
     txt_draw_alpha(lt, cx, yTitle, a); }
 
   // --- the BUTTON row: the device's transport ------------------------------
@@ -3905,9 +3960,26 @@ static void drawPlayer(Uint32 now) {
     // The row's left edge is the BAR's left edge; the first circle is centred half
     // a diameter in from it, so its rim and the bar's end line up.
     float x0   = cx + PLR_BTN_D * 0.5f;
+    // THE UNFOLD: the three buttons slide out of the "..." slot, each a beat
+    // after the one before, and fade in as they go; the dots fade out under the
+    // first. The puck does not move: it is already on that slot.
+    int moreSlot = moreOpen ? rowSlot(row, n, PLR_ASPECT) : -1;
+    float eMore[3] = { 1.0f, 1.0f, 1.0f };
+    for (int k = 0; k < 3; k++) {
+      float t = (moreAnim - k * 0.15f) / 0.70f;
+      t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+      eMore[k] = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    }
     for (int i = 0; i < n; i++) {
       int act = row[i];
       float bcx = x0 + i * step;
+      float aIcon = a;
+      if (moreSlot >= 0 && i >= moreSlot) {
+        int k = i - moreSlot;
+        float e = eMore[k < 3 ? k : 2];
+        bcx = x0 + (moreSlot + k * e) * step;
+        aIcon = a * e;
+      }
       float f = focusB[act];
       // The glyph crosses with the puck under it: white on the picture, black on
       // the white circle, both on the same 180ms the circle fades in on. Switching
@@ -3918,6 +3990,8 @@ static void drawPlayer(Uint32 now) {
         continue;
       }
       buttonCircle(bcx, cyButtons, f, a);
+      if (act == PLR_ASPECT && moreSlot >= 0 && eMore[0] < 1.0f)
+        iconMore(bcx, cyButtons, a * fmaxf(0.0f, 1.0f - moreAnim * 5.0f), luma);
       if (a > 0.3f)
         pointer_zone(bcx - PLR_BTN_D * 0.5f, cyButtons - PLR_BTN_D * 0.5f,
                      PLR_BTN_D, PLR_BTN_D, pointButton, act, 0);
@@ -3930,9 +4004,10 @@ static void drawPlayer(Uint32 now) {
         // Phosphor's stack in BOLD, the weight of every other glyph on this row,
         // and like them it does not fill on focus: the puck is the focus.
         case PLR_SOURCES:  iconFile(bcx, cyButtons, a, luma, "stack", PLR_ICON_H); break;
-        case PLR_STATS:    iconFile(bcx, cyButtons, a, luma, "stats", PLR_ICON_H); break;
-        case PLR_DETAILS:  iconFile(bcx, cyButtons, a, luma, "details", PLR_ICON_H); break;
-        default:           iconAspect(bcx, cyButtons, a, luma); break;   // PLR_ASPECT
+        case PLR_STATS:    iconFile(bcx, cyButtons, aIcon, luma, "stats", PLR_ICON_H); break;
+        case PLR_DETAILS:  iconFile(bcx, cyButtons, aIcon, luma, "details", PLR_ICON_H); break;
+        case PLR_MORE:     iconMore(bcx, cyButtons, a, luma); break;
+        default:           iconAspect(bcx, cyButtons, aIcon, luma); break;   // PLR_ASPECT
       }
     }
     // The label under the focused button (.player-control-btn::after): 20/bold at
@@ -3949,14 +4024,24 @@ static void drawPlayer(Uint32 now) {
       if (f > 0.004f) {
         static const char *NAMES[PLR_NBTNS] = {
           "Play", "Next episode", "Subtitles", "Audio", "Episodes", "Sources",
-          "Aspect Ratio", "Stream stats", "Details" };
+          "Aspect Ratio", "Stream stats", "Details", "More" };
         // While the source opens, play has nothing to toggle yet: the design
         // labels it "Starting…" until there is a picture.
         const char *name = button != PLR_PLAY ? NAMES[button]
                          : player_loading() ? "Starting\xe2\x80\xa6"
                          : playing ? "Pause" : "Play";
+        char tipCC[80]; const char *tipState = NULL;
+        if (button == PLR_CC) {
+          const char *code = tracks_external_language();
+          int li = (code && code[0]) ? lang_of(code) : -1;
+          const char *lang = li >= 0 ? lang_name(li) : "";
+          snprintf(tipCC, sizeof tipCC, "\xc2\xb7 %s", lang[0] ? lang : "Off");
+          name = "Subtitles"; tipState = tipCC;
+        }
         TxtLine label = txt_line(TXT_PLR_TIP, name, 255, 255, 255, 255);
-        float lx = x0 + slot * step - label.w * 0.5f;
+        TxtLine lstate = tipState ? txt_line_trim(TXT_PLR_TIP, tipState, 255, 255, 255, 255, 260.0f) : (TxtLine){0};
+        float tg = lstate.tex ? 8.0f : 0.0f;
+        float lx = x0 + slot * step - (label.w + tg + lstate.w) * 0.5f;
         float ly = cyButtons + PLR_BTN_D * 0.5f + PLR_BTN_TIP + (1.0f - f) * 4.0f;
         // `text-shadow: 0 2px 8px rgba(0,0,0,0.8)`. A blur is not available here,
         // so it is a black copy 2px down at the sheet's own 0.8 — the same way the
@@ -3967,6 +4052,11 @@ static void drawPlayer(Uint32 now) {
         { TxtLine sh = txt_line(TXT_PLR_TIP, name, 0, 0, 0, 255);
           txt_draw_alpha(sh, lx, ly + 2.0f, a * 0.80f * f); }
         txt_draw_alpha(label, lx, ly, a * 0.92f * f);
+        if (lstate.tex) {
+          TxtLine shs = txt_line_trim(TXT_PLR_TIP, tipState, 0, 0, 0, 255, 260.0f);
+          txt_draw_alpha(shs, lx + label.w + tg, ly + 2.0f, a * 0.80f * f);
+          txt_draw_alpha(lstate, lx + label.w + tg, ly, a * 0.60f * f);
+        }
       } }
 
     // --- the time readout, at the right-hand end of the same row -------------
@@ -3990,7 +4080,7 @@ static void drawPlayer(Uint32 now) {
       // The elapsed half reads the TARGET while aiming — the web app's
       // `formatTime(effectiveProgressSeconds)`. The number under your thumb has to
       // be the one you are moving, or the pill is the only feedback you get.
-      fmtTime(t1, sizeof t1, seekActive ? seekPreview : posSeg, 0);
+      fmtTime(t1, sizeof t1, posSeg, 0);
       fmtTime(t2, sizeof t2, durationSeg, 0);
       snprintf(tail, sizeof tail, " / %s", t2);
 
@@ -4012,7 +4102,7 @@ static void drawPlayer(Uint32 now) {
         // Empty at zero, like formatSeekDelta: seeking ten seconds forward and ten
         // back has moved you nowhere, and "+0:00" is a worse answer than silence.
         // The quick seek has its own readout at the side; the pill is the bar's.
-        if (a > 0.005f && pa > 0.004f && rounded != 0) {
+        if (0 && a > 0.005f && pa > 0.004f && rounded != 0) {
           char mag[24];
           fmtTime(mag, sizeof mag, (float)(rounded < 0 ? -rounded : rounded), 0);
           snprintf(pill, sizeof pill, "%s%s",
@@ -4033,6 +4123,10 @@ static void drawPlayer(Uint32 now) {
       lt = txt_line(TXT_PLR_TIME_T, tail, 255, 255, 255, 255);
       ty = cyButtons - (float)le.h * 0.5f;
       ty += (yBar - PLR_QUICK_TIME_GAP - (float)le.h - ty) * (1.0f - full);
+      { TxtLine st = txt_line(TXT_PLR_TIME_T, tail, 0, 0, 0, 255);
+        TxtLine se = txt_line(TXT_PLR_TIME, t1, 0, 0, 0, 255);
+        txt_draw_alpha(st, right - lt.w, ty + 2.0f, ab * 0.40f);
+        txt_draw_alpha(se, right - lt.w - le.w, ty + 2.0f, ab * 0.40f); }
       txt_draw_alpha(lt, right - lt.w,        ty, ab * 0.60f);
       txt_draw_alpha(le, right - lt.w - le.w, ty, ab * 0.96f);
     }
@@ -4040,6 +4134,24 @@ static void drawPlayer(Uint32 now) {
     // THE HOVER BUBBLE (.player-progress-hover-time): 20px above the bar's middle,
     // near-black at 0.92, radius 8. Centred on the marker but held inside the
     // bar's span, so it never hangs off either end while the marker still does.
+    if (seekActive && durationSeg > 0.0f && a > 0.005f) {
+      char ht[24];
+      float sf = anim_clamp(seekShown / durationSeg, 0.0f, 1.0f);
+      fmtTime(ht, sizeof ht, seekPreview, 0);
+      { char dt[24], mag[24];
+        float delta = seekPreview - posSeg;
+        int rounded = (int)(delta >= 0.0f ? delta + 0.5f : delta - 0.5f);
+        fmtTime(mag, sizeof mag, (float)(rounded < 0 ? -rounded : rounded), 0);
+        snprintf(dt, sizeof dt, "  %s%s", rounded >= 0 ? "+" : "\xe2\x88\x92", mag);
+        TxtLine lh = txt_line(TXT_PLR_TIME, ht, 255, 255, 255, 255);
+        TxtLine ld = txt_line(TXT_PLR_TIME_T, dt, 255, 255, 255, 255);
+        float pw = (float)lh.w + (float)ld.w + 36.0f, ph = (float)lh.h + 16.0f;
+        float px = anim_clamp(cx + cw * sf - pw * 0.5f, cx, cx + cw - pw);
+        GfxRect r = { px, yBar + hRail * 0.5f - 28.0f - ph, pw, ph };
+        gfx_color(r, 10.0f / ph, 10.0f / 255.0f, 12.0f / 255.0f, 16.0f / 255.0f, 0.92f * a);
+        txt_draw_alpha(lh, r.x + 18.0f, r.y + (ph - (float)lh.h) * 0.5f, a);
+        txt_draw_alpha(ld, r.x + 18.0f + lh.w, r.y + (ph - (float)ld.h) * 0.5f, a * 0.60f); }
+    }
     if (hoverA > 0.004f) {
       char ht[24];
       fmtTime(ht, sizeof ht, hoverFrac * durationSeg, 0);
@@ -4073,7 +4185,10 @@ static void drawPlayer(Uint32 now) {
     time_t nowT = time(NULL);
     struct tm lt;
     char hora[8], end[32];
-    float yRel = PLR_PAD_BOTTOM + slideDown;
+    // It moves AWAY from the footer as the controls leave, up and out of its own
+    // corner, mirroring the block below it. It used to take the footer's
+    // slideDown as is, so it dropped towards the middle of the picture on the way out.
+    float yRel = PLR_PAD_BOTTOM - slideDown;
     float right = NV_SCREEN_W - PLR_MARGIN;
     localtime_r(&nowT, &lt);
     strftime(hora, sizeof hora, "%H:%M", &lt);
@@ -4086,7 +4201,7 @@ static void drawPlayer(Uint32 now) {
     { TxtLine lh = txt_line(TXT_PG_CLOCK, hora, 255, 255, 255, 255);
       TxtLine lf = txt_line(TXT_PLR_ENDS, end, 255, 255, 255, 255);
       txt_draw_alpha(lh, right - lh.w, yRel, a);
-      txt_draw_alpha(lf, right - lf.w, yRel + lh.h + PLR_META_GAP, a * 0.55f); }
+      txt_draw_alpha(lf, right - lf.w, yRel + lh.h + PLR_META_GAP, a * 0.78f); }
   }
 
   // There used to be an age-rating badge here with the title's GENRE beside it, which
