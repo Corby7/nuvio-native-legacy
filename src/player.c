@@ -3853,21 +3853,25 @@ static void drawPlayer(Uint32 now) {
   // the same voice and made the line read as a filename under the title. Split, the
   // code becomes the label and the name is what the eye lands on — the same
   // division the time readout makes between the elapsed time and its " / total".
-  // The spaced "S1 E3" is easier to read at distance than the run-together "S1E3".
+  // "Season 1, Episode 3 Â· The Meadow": spelled out, the code in the line's dim
+  // voice and the name brighter, rather than a bold, run-together "S1E3".
   if (epT > 0) {
-    char code[24];
+    char code[48];
     const char *name = strstr(lineEp, " \xc2\xb7 ");
     name = name ? name + 4 : "";
-    snprintf(code, sizeof code, "S%d E%d", epT, epE);
-    { TxtLine lc = txt_line(TXT_PLR_EPCODE, code, 255, 255, 255, 255);
-      float gap = name[0] ? 16.0f : 0.0f;
+    snprintf(code, sizeof code, "Season %d, Episode %d", epT, epE);
+    { TxtLine lc = txt_line(TXT_PLR_EPNAME, code, 255, 255, 255, 255);
+      TxtLine ld = txt_line(TXT_PLR_EPNAME, "\xc2\xb7", 255, 255, 255, 255);
+      const float gap = 14.0f;
       TxtLine ln = name[0] ? txt_line_trim(TXT_PLR_EPNAME, name, 255, 255, 255, 255,
-                                           cw * .67f - lc.w - gap)
+                                           cw * .67f - lc.w - ld.w - 2.0f * gap)
                            : (TxtLine){ 0 };
-      float h = (float)(lc.h > ln.h ? lc.h : ln.h);
-      yMetaBase -= h;
-      txt_draw_alpha(lc, cx, yMetaBase, a * 0.55f);
-      if (ln.tex) txt_draw_alpha(ln, cx + lc.w + gap, yMetaBase, a * 0.92f);
+      yMetaBase -= lc.h;
+      txt_draw_alpha(lc, cx, yMetaBase, a * 0.62f);
+      if (ln.tex) {
+        txt_draw_alpha(ld, cx + lc.w + gap, yMetaBase, a * 0.40f);
+        txt_draw_alpha(ln, cx + lc.w + ld.w + 2.0f * gap, yMetaBase, a * 0.95f);
+      }
       yMetaBase -= PLR_META_GAP; }
   } else if (trailerMode) {
     // The trailer's own name where a series puts its episode, in the same voice.
