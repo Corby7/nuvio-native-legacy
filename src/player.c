@@ -4185,7 +4185,10 @@ static void drawPlayer(Uint32 now) {
     time_t nowT = time(NULL);
     struct tm lt;
     char hora[8], end[32];
-    float yRel = PLR_PAD_BOTTOM + slideDown;
+    // It moves AWAY from the footer as the controls leave, up and out of its own
+    // corner, mirroring the block below it. It used to take the footer's
+    // slideDown as is, so it dropped towards the middle of the picture on the way out.
+    float yRel = PLR_PAD_BOTTOM - slideDown;
     float right = NV_SCREEN_W - PLR_MARGIN;
     localtime_r(&nowT, &lt);
     strftime(hora, sizeof hora, "%H:%M", &lt);
