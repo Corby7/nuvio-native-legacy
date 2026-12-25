@@ -109,6 +109,13 @@ static void *chooseSource(void *u) {
 // `threadSource` is joined only when one was started: a Play that uses the check
 // made ahead of it (below) goes to the hand-over with no thread behind it.
 static int joinSource;
+// THE NEXT SOURCE, ON ITS OWN. A source that passed the link check can still fail
+// in the pipeline; the player asks for another (player_requested_retry) and the
+// walk runs again without it. At most NV_SOURCE_RETRIES a title: past that it is
+// not the source, and the viewer is told instead of shown one more loading screen.
+#define NV_SOURCE_RETRIES 3
+static int retries;
+static char retryTarget[64];
 static int startCheck(void) {
   if (pthread_create(&threadSource, NULL, chooseSource, NULL) != 0) return 0;
   joinSource = 1;
@@ -342,6 +349,43 @@ static void fetchForPlayer(void) {
     addons_fetch_subtitles(target,c->kind);
   }
 }
+static void retriesReset(void) {
+  retries = 0; retryTarget[0] = 0;
+  stream_failed_clear();
+}
+static void retrySource(float pct, int played) {
+  char target[64];
+  int title = player_index(), t = 0, e = 0;
+  targetPlayer(target, sizeof target);
+  // Another episode is another set of files, with its own tries.
+  if (strcmp(target, retryTarget)) {
+    retriesReset();
+    snprintf(retryTarget, sizeof retryTarget, "%s", target);
+  }
+  stream_mark_failed(stream_current(), played);
+  if (retries >= NV_SOURCE_RETRIES) {
+    printf("source: %d replacements failed too, giving up\n", retries);
+    player_error_source();
+    return;
+  }
+  retries++;
+  printf("source: did not play, trying another (%d of %d) from %.1f%%\n",
+         retries, NV_SOURCE_RETRIES, pct);
+  mark("source: failed, trying the next one");
+  player_episode_current(&t, &e);
+  // The road a change of source in the sheet takes, with the choice left to the
+  // walk. The place comes from the player, not from the item: it is right even
+  // where nothing was saved, and 0 where the viewer asked to start over.
+  player_shutdown_source();
+  player_open(title, NULL);
+  player_set_episode(t, e);
+  player_resume_at(pct);
+  player_toast("That source didn't play \xC2\xB7 Trying another", 0);
+  // Mid-film the whole list can be past its links' life.
+  if (stream_age_ms() > NV_LINK_VALID_MS) fetchForPlayer();
+  triedEarly = verifyEarly = 0;
+  waitingSource = 1;
+}
 static void episodeOfDetail(void) {
   int t=0,e=0;
   detail_ep_focus(&t,&e);
@@ -378,6 +422,7 @@ int app_start(const char *dirArt) {
 }
 
 void app_event(const SDL_Event *e) {
+  if (e->type == SDL_KEYDOWN) player_attended();
   if (e->type == SDL_QUIT) {
     // In the log, because it is the only evidence of HOW a session ended: the
     // system closing the app or switching the TV off arrives here, a kill does not.
@@ -967,6 +1012,12 @@ void app_update(float dt, Uint32 now) {
         aheadAsked = 0;
       }
     } }
+  if (!player_is_open()) { if (retries || retryTarget[0]) retriesReset(); }
+  else {
+    float pct; int played;
+    if (waitingSource == 0 && player_requested_retry(&pct, &played) && !player_wants_exit())
+      retrySource(pct, played);
+  }
   int source;
   if (waitingSource != 2 && stream_sheet_chose(&source)) {
     const Stream *s = stream_item(source);
@@ -974,6 +1025,7 @@ void app_update(float dt, Uint32 now) {
     if (s) video_set_dv(s->dolbyVision);
     if (s) {
       waitingSource=0;
+      retriesReset();
       int title=player_is_open()?player_index():detail_index(), t=0,e=0;
       // REMEMBER THE PICK, and only a manual one: what the automatic rule
       // chooses never becomes a preference (sourcepref.h).
@@ -983,6 +1035,7 @@ void app_update(float dt, Uint32 now) {
       else detail_ep_focus(&t,&e);
       player_open(title,NULL);
       player_set_episode(t,e);
+      player_source_by_hand();
       if (s->url[0]) {
         stream_set_current(source);
         playSource(s);

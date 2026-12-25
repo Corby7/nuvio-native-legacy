@@ -262,7 +262,7 @@ static float seekStepFor(int repeats) {
 // DETAILS closes the row: it leaves the player, so it is the one action that
 // ends what the others adjust, and it sits where the hand reaches it last.
 enum { PLR_PLAY, PLR_NEXT, PLR_CC, PLR_AUDIO, PLR_EPISODES,
-       PLR_SOURCES, PLR_ASPECT, PLR_STATS, PLR_DETAILS, PLR_NBTNS };
+       PLR_SOURCES, PLR_ASPECT, PLR_SLEEP, PLR_STATS, PLR_DETAILS, PLR_NBTNS };
 
 static int   is_open = 0, exiting = 0, requestedExit = 0;
 static int   idx = 0;
@@ -462,6 +462,20 @@ static int nextDismissed;
 // close button puts it away.
 #define PLR_NEXT_MS (settings_next_countdown() * 1000.0f)
 static float nextElapsed;
+// STILL WATCHING? How many episodes in a row autoplay has started since the last
+// key. When the ones watched that way reach the Settings row's number the Up next
+// card asks instead of counting (askStill), and waits PLR_STILL_HOLD_MS past the end
+// before the player closes: long enough to find the remote.
+#define PLR_STILL_HOLD_MS 60000u
+static int unattended;
+// THE SLEEP TIMER, a button that steps through its lengths like the aspect one. It
+// belongs to the evening and not to the title: it runs on across episodes and
+// films, and is not saved. SLEEP_END stops at the end of the episode instead.
+enum { SLEEP_OFF, SLEEP_15, SLEEP_30, SLEEP_45, SLEEP_60, SLEEP_90, SLEEP_END, SLEEP_N };
+static const int SLEEP_MIN[SLEEP_N] = { 0, 15, 30, 45, 60, 90, 0 };
+#define PLR_SLEEP_WARN_MS 60000u
+static int    sleepMode, sleepWarned;
+static Uint32 sleepAt;   // when it runs out; meaningless in SLEEP_OFF and SLEEP_END
 static void reportReset(void);   // see REPORTING WHILE IT PLAYS
 static void aevStop(void);       // the addons' "stop", same place
 
@@ -491,7 +505,8 @@ static float  rolledMs;
 // the Up next card away.
 static int    rolledOnce;
 static int introIdx=-1, introT=-1, introE=-1;
-static int resumeApplied, resumePct;
+static int resumeApplied;
+static float resumePct;   // where to start, as a share of the length; 0 the beginning
 
 static void fmtTime(char *b, size_t n, float seg, int negative);
 
@@ -593,7 +608,23 @@ void player_report_failure(const char *stage, const char *reason) {
 }
 
 // Called on every open and every source change: the watches start over.
+// ANOTHER SOURCE, PLEASE (player_requested_retry). An error the pipeline does not
+// recover from on its own starts a short wait, and only a picture that is still not
+// moving at the end of it asks: some errors are about one track, and playback
+// carries on through them. "is not running" gets longer, because video.c answers
+// that one itself with a reload.
+#define PLR_RETRY_MS       4000u
+#define PLR_RETRY_DIED_MS 15000u
+static Uint32 retrySince, retryWait;
+static float  retryRolled;
+static int    reqRetry, sourceByHand;
+static void retryArm(Uint32 now, Uint32 wait) {
+  if (trailerMode || retrySince) return;
+  retrySince = now ? now : 1; retryWait = wait; retryRolled = 0.0f;
+}
+
 static void failWatchReset(void) {
+  retrySince = 0; reqRetry = 0;
   failErrSeen = video_error_count();
   failEosSeen = video_eos_count();
   loadStartAt = SDL_GetTicks();
@@ -628,8 +659,24 @@ const CatEp *player_next_episode(void) {
   }
   return best;
 }
-void player_error_source(void) { waitingSource = 0; errorSource = 1; visible = 1; playing = 0; }
+void player_error_source(void) {
+  waitingSource = 0; errorSource = 1; visible = 1; playing = 0;
+  // Said and done: the 45 s watch has nothing to add about the same source.
+  retrySince = 0; failLoadLogged = 1;
+}
 void player_start_over(void) { resumePct = 0; }
+void player_resume_at(float pct) { resumePct = pct; }
+void player_source_by_hand(void) { sourceByHand = 1; }
+void player_attended(void) { unattended = 0; }
+int player_requested_retry(float *pct, int *played) {
+  if (!reqRetry) return 0;
+  reqRetry = 0;
+  *played = rolledOnce;
+  // Where it had got to, once it had really played; before that, where it was
+  // going to start — the resume seek may not have landed yet.
+  *pct = rolledOnce && durationSeg > 1.0f ? 100.0f * posSeg / durationSeg : resumePct;
+  return 1;
+}
 void player_set_episode(int t, int e) {
   const CatItem *c = item();
   epT = t; epE = e; lineEp[0] = 0;
@@ -1012,6 +1059,46 @@ static void hint(const char *text, const char *icon, int kind) {
   toastSet(text, icon, kind, PLR_HINT_MS);
 }
 
+// "Off", "24 min" (what is left, not what was set) or "End of episode".
+static void sleepText(char *dst, size_t n) {
+  if (sleepMode == SLEEP_END) snprintf(dst, n, "End of episode");
+  else if (sleepMode) {
+    Sint32 left = (Sint32)(sleepAt - SDL_GetTicks());
+    snprintf(dst, n, "%d min", left > 0 ? (int)((left + 59999) / 60000) : 0);
+  } else snprintf(dst, n, "Off");
+}
+
+static void sleepCycle(void) {
+  char left[24], text[64];
+  sleepMode = (sleepMode + 1) % SLEEP_N;
+  // A film has no next episode to stop before.
+  if (sleepMode == SLEEP_END && epT < 1) sleepMode = SLEEP_OFF;
+  sleepAt = SDL_GetTicks() + (Uint32)SLEEP_MIN[sleepMode] * 60000u;
+  sleepWarned = 0;
+  sleepText(left, sizeof left);
+  snprintf(text, sizeof text, "Sleep timer \xC2\xB7 %s", left);
+  toastSet(text, "sleep", NOTE_MODE, PLR_TOAST_MS);
+  printf("[player] sleep timer: %s\n", left);
+  fflush(stdout);
+}
+
+// Running out is Back: the same fade, the place saved on the way out. Any sheet
+// over the player goes first, or it would be left standing over the page.
+static void sleepTick(Uint32 now) {
+  Sint32 left;
+  if (!sleepMode || sleepMode == SLEEP_END || exiting) return;
+  left = (Sint32)(sleepAt - now);
+  if (left <= 0) {
+    printf("[player] sleep timer ran out\n"); fflush(stdout);
+    sleepMode = SLEEP_OFF;
+    tracks_close(); stream_sheet_close(); episodes_close();
+    exiting = 1; requestedExit = 1;
+  } else if (left <= (Sint32)PLR_SLEEP_WARN_MS && !sleepWarned) {
+    sleepWarned = 1;
+    hint("Sleep timer \xC2\xB7 Stopping in 1 minute", "sleep", NOTE_WARN);
+  }
+}
+
 static void openSession(int indexCatalog, const char *url) {
   int n = cat_n(); if (n < 1) n = 1;
   idx = ((indexCatalog % n) + n) % n;
@@ -1031,7 +1118,10 @@ static void openSession(int indexCatalog, const char *url) {
   endAt = 0; endHeld = 0; endSaved = 0; endEosSeen = video_eos_count();
   reportReset();
   skipElapsed = 0; skipChunkEnd = 0; skipAutoHidden = 0; rolledMs = 0; rolledOnce = 0;
-  resumeApplied=0;
+  resumeApplied=0; sourceByHand = 0;
+  // Ran out while nothing was playing: there was nothing to stop.
+  if (sleepMode && sleepMode != SLEEP_END && (Sint32)(SDL_GetTicks() - sleepAt) >= 0)
+    sleepMode = SLEEP_OFF;
   button = PLR_PLAY;
   memset(focusB, 0, sizeof focusB);
   posSeg = 0.0f;
@@ -1068,6 +1158,7 @@ static void openSession(int indexCatalog, const char *url) {
   if (url && *url && !hasVideo) {
     player_report_failure("load", "the pipeline refused the URL");
     player_error_source();
+    retryArm(SDL_GetTicks(), 0);
   }
 }
 
@@ -1176,6 +1267,7 @@ void player_set_source(const char *url) {
   if (!hasVideo) {
     player_report_failure("load", "the pipeline refused the URL");
     player_error_source();
+    retryArm(SDL_GetTicks(), 0);
   }
   applyAspect();
 }
@@ -1350,6 +1442,7 @@ static int rowButtons(int *out) {
   if (epT > 0) out[n++] = PLR_EPISODES;
   if (!trailerMode) out[n++] = PLR_SOURCES;
   out[n++] = PLR_ASPECT;
+  if (!trailerMode) out[n++] = PLR_SLEEP;
   out[n++] = PLR_STATS;
   if (!trailerMode) out[n++] = PLR_DETAILS;
   return n;
@@ -1475,6 +1568,19 @@ const CatEp *player_prefetch_next(void) {
   return player_next_episode();
 }
 
+// Has autoplay run long enough without a key to ask? The episode now ending is one
+// of them, which is the + 1.
+static int askStill(void) {
+  int after = settings_still_watching();
+  return after > 0 && unattended + 1 >= after;
+}
+// Will the next episode start by itself? Not with autoplay off, not once the viewer
+// has pressed onto the card, not while the card is asking, and not when the sleep
+// timer ends with this episode.
+static int nextAuto(void) {
+  return settings_next_autoplay() && !nextTouched && !askStill() && sleepMode != SLEEP_END;
+}
+
 static int nextCardUp(void) {
   // NOT WHILE AN EPISODE IS LOADING. playbackReady() is true for the whole
   // source search (there is no pipeline yet, so !hasVideo), and on the TV a
@@ -1593,8 +1699,7 @@ static void nextTick(float dt) {
   const CatEp *p;
   int ended = durationSeg > 1.0f && posSeg >= durationSeg - 1.0f;
   if (!nextCardUp()) { nextElapsed = 0; nextTouched = 0; nextSel = 0; return; }
-  // Nothing counts with autoplay off, or once the viewer has pressed onto the card.
-  if (!settings_next_autoplay() || nextTouched) return;
+  if (!nextAuto()) return;
   if ((!playing && !ended) || episodes_shown() > 0.0f || tracks_shown() > 0.0f ||
       stream_sheet_shown() > 0.0f) return;
   nextElapsed += dt * 1000.0f;
@@ -1603,6 +1708,7 @@ static void nextTick(float dt) {
   p = player_next_episode();
   if (p && !reqNextT) {
     reqNextT = p->season; reqNextE = p->episode;
+    unattended++;
     printf("[player] next-episode countdown ran out, playing S%dE%d\n",
            p->season, p->episode);
     fflush(stdout);
@@ -1625,6 +1731,12 @@ static void endHandOff(void) {
   fflush(stdout);
 }
 
+// A question on screen gets time to be answered.
+static Uint32 endHold(void) {
+  return settings_next_autoplay() && nextCardUp() && askStill() && sleepMode != SLEEP_END
+         ? PLR_STILL_HOLD_MS : PLR_END_HOLD_MS;
+}
+
 static void endTick(Uint32 now) {
   int eo = video_eos_count();
   int atEnd = durationSeg > 1.0f && posSeg >= durationSeg - 1.0f;
@@ -1636,7 +1748,7 @@ static void endTick(Uint32 now) {
   if (!ended || endHeld || exiting) return;
   // AUTOPLAY HAS IT. The card's countdown carries on past the end (nextTick) and
   // asks for the next episode itself; this only steps in when nothing will.
-  if (reqNextT || (settings_next_autoplay() && nextCardUp() && !nextTouched)) return;
+  if (reqNextT || (nextCardUp() && nextAuto())) return;
   // Not out from under a sheet the viewer is using: the hold waits for it.
   if (episodes_shown() > 0.0f || tracks_shown() > 0.0f || stream_sheet_shown() > 0.0f)
     return;
@@ -1644,11 +1756,11 @@ static void endTick(Uint32 now) {
     endAt = now ? now : 1;
     if (!trailerMode && !endSaved) { saveProgress(); endSaved = 1; }
     printf("[player] reached the end (%s), closing in %.1fs\n",
-           eo != endEosSeen ? "endOfStream" : "position", PLR_END_HOLD_MS / 1000.0f);
+           eo != endEosSeen ? "endOfStream" : "position", endHold() / 1000.0f);
     fflush(stdout);
     return;
   }
-  if (msSince(now, endAt) < PLR_END_HOLD_MS) return;
+  if (msSince(now, endAt) < endHold()) return;
   endHandOff();
   exiting = 1; requestedExit = 1;
 }
@@ -1675,6 +1787,9 @@ static float pauseAnim;
 static int   pauseOn;
 
 static int pauseWanted(Uint32 now) {
+  // Stopped at the end is not paused: the player is about to leave, or the card is
+  // asking "Still watching?" and this would come up over the question.
+  if (endAt && !endHeld) return 0;
   return !playing && !trailerMode && !exiting && !errorSource && !seekActive &&
          playbackReady() && !player_loading() && !statsOpen &&
          !episodes_is_open() && !stream_sheet_is_open() && !tracks_is_open() &&
@@ -1828,7 +1943,9 @@ void player_event(const SDL_Event *e) {
   // THE HOLD AT THE END: any key but Back keeps the player open, paused at the
   // end, and does nothing else — the key that stops the close must not also seek
   // or toggle. Back carries on below and leaves, which is what it was going to do.
-  if (endAt && !endHeld && k != SDLK_ESCAPE && k != SDLK_AC_BACK &&
+  // OK on the Up next card is the exception: the card is asking for exactly that.
+  if (endAt && !endHeld && !((k == SDLK_RETURN || k == SDLK_KP_ENTER) && nextCardUp() &&
+                             (!visible || cardFocus)) && k != SDLK_ESCAPE && k != SDLK_AC_BACK &&
       k != SDLK_BACKSPACE && k != SDLK_DELETE) {
     endHeld = 1;
     printf("[player] stayed at the end (key during the hold)\n");
@@ -1920,6 +2037,7 @@ void player_event(const SDL_Event *e) {
       case PLR_CC:      reqTracks = 2;     break;   // 2 = the subtitle column
       case PLR_SOURCES:  reqSources = 1; break;
       case PLR_EPISODES: if (epT > 0) episodes_open(idx, epT, epE); break;
+      case PLR_SLEEP:    sleepCycle(); break;
       case PLR_STATS:    statsOpen = !statsOpen; break;
       // The same exit as Back — the fade, the progress saved on the way out — and
       // then the title page, which app.c opens unless it is already underneath.
@@ -2142,6 +2260,20 @@ static void keepEpisodes(Uint32 now) {
   disc_episodes(idx, 0);
 }
 
+// See retryArm. The wait holds while something else may still settle it: a
+// reconnect under way, a seek in flight, the viewer in the sources sheet, or a
+// pause — a paused film is not failing anybody until it is asked to play.
+static void retryTick(Uint32 now) {
+  if (!retrySince || reqRetry || exiting || waitingSource) return;
+  if (startImage && retryRolled > 1.5f) { retrySince = 0; return; }
+  if (endAt || (sourceByHand && !startImage)) return;
+  if (video_net_retrying() || seekActive || settleAt || stream_sheet_is_open() ||
+      (startImage && !playing && !errorSource)) { retrySince = now ? now : 1; return; }
+  if (msSince(now, retrySince) < retryWait) return;
+  retrySince = 0;
+  reqRetry = 1;
+}
+
 void player_update(float dt, Uint32 now) {
   followTitle();
   if (seekActive && !barDrag && !settings_animations_reduced())
@@ -2204,7 +2336,10 @@ void player_update(float dt, Uint32 now) {
         snprintf(r, sizeof r, "connection dropped, reconnecting (pipeline error: %s)", e);
         reportFailure(startImage ? "playback" : "load", r, 0);
         if (!netSaid) { netSaid = 1; hint("Connection dropped \xC2\xB7 Reconnecting", "notice_wifi_off", NOTE_BUSY); }
-      } else player_report_failure(startImage ? "playback" : "load", r);
+      } else {
+        player_report_failure(startImage ? "playback" : "load", r);
+        retryArm(now, strstr(e, "is not running") ? PLR_RETRY_DIED_MS : PLR_RETRY_MS);
+      }
     }
     { int sc = video_stall_count();
       int was = slowSeen;
@@ -2237,6 +2372,8 @@ void player_update(float dt, Uint32 now) {
                video_active() ? "pipeline loaded, loadCompleted never came"
                               : "pipeline never took the media");
       player_report_failure("load", r);
+      retrySince = 0;
+      retryArm(now, 0);
     }
     if (waitingSource && !failSearchLogged && msSince(now, loadStartAt) > PLR_FAIL_SEARCH_MS) {
       failSearchLogged = 1;
@@ -2272,7 +2409,9 @@ void player_update(float dt, Uint32 now) {
   // the centre — ~10px on a wide wordmark — and the page's own copy then takes over in
   // place: a visible jump on the last frame. At 0.003 the gap is under a pixel.
   if (exiting && entry < (fromDetail ? 0.003f : 0.02f)) {
-    is_open = 0; exiting = 0; entry = 0.0f; flying = 0; return; }
+    is_open = 0; exiting = 0; entry = 0.0f; flying = 0;
+    if (sleepMode == SLEEP_END) sleepMode = SLEEP_OFF;   // that episode is over
+    return; }
 
   // With a pipeline, the position and duration come FROM IT; dt only serves the
   // animations. The added-up clock still exists for when there is no video (on the
@@ -2317,8 +2456,11 @@ void player_update(float dt, Uint32 now) {
   { float step = posSeg - posBefore;
     if (step < 0.0f || step > 1.0f || settleAt) rolledMs = 0;
     else if (playing && playbackReady() && !player_loading()) rolledMs += dt * 1000.0f;
-    if (rolledMs >= PLR_SKIP_LEAD_MS) rolledOnce = 1; }
+    if (rolledMs >= PLR_SKIP_LEAD_MS) rolledOnce = 1;
+    if (step > 0.0f && step < 1.0f && !settleAt) retryRolled += step; }
   endTick(now);
+  retryTick(now);
+  sleepTick(now);
 
   // THE SUBTITLE CHOOSES ITSELF, once per playback, from the Settings row. Held
   // back until the first frame with a picture: before that the pipeline has no
@@ -3014,14 +3156,16 @@ static void nextPill(float x, float y, float w, float h, const char *label,
 static void drawNextCard(const CatEp *next) {
   char kick[40], label[40];
   TxtLine kickL, nameL;
-  int counting = settings_next_autoplay() && !nextTouched;
+  int counting = nextAuto();
+  int asking = settings_next_autoplay() && askStill() && sleepMode != SLEEP_END;
   int hot = cardHot();
   float pad = NV_NEXT_PANEL_PAD, bh = NV_NEXT_BTN_H;
   float fill = counting ? nextElapsed / PLR_NEXT_MS : 0.0f;
   float pillW, colW, w, h, x, y, sx, sy, cx, by, a = entry;
   GfxRect panel;
 
-  snprintf(kick, sizeof kick, "UP NEXT / S%d E%d", next->season, next->episode);
+  snprintf(kick, sizeof kick, "%s / S%d E%d", asking ? "STILL WATCHING?" : "UP NEXT",
+           next->season, next->episode);
   kickL = txt_line(TXT_NEXT_KICK, kick, 201, 202, 210, 255);
   // "Next episode in 9" while it counts, plain "Next episode" once it does not.
   // With autoplay on the pill is sized for "in 00" for the card's whole life: it
@@ -3930,6 +4074,7 @@ static void drawPlayer(Uint32 now) {
         // Phosphor's stack in BOLD, the weight of every other glyph on this row,
         // and like them it does not fill on focus: the puck is the focus.
         case PLR_SOURCES:  iconFile(bcx, cyButtons, a, luma, "stack", PLR_ICON_H); break;
+        case PLR_SLEEP:    iconFile(bcx, cyButtons, a, luma, "sleep", PLR_ICON_H); break;
         case PLR_STATS:    iconFile(bcx, cyButtons, a, luma, "stats", PLR_ICON_H); break;
         case PLR_DETAILS:  iconFile(bcx, cyButtons, a, luma, "details", PLR_ICON_H); break;
         default:           iconAspect(bcx, cyButtons, a, luma); break;   // PLR_ASPECT
@@ -3949,12 +4094,20 @@ static void drawPlayer(Uint32 now) {
       if (f > 0.004f) {
         static const char *NAMES[PLR_NBTNS] = {
           "Play", "Next episode", "Subtitles", "Audio", "Episodes", "Sources",
-          "Aspect Ratio", "Stream stats", "Details" };
+          "Aspect Ratio", "Sleep timer", "Stream stats", "Details" };
         // While the source opens, play has nothing to toggle yet: the design
         // labels it "Starting…" until there is a picture.
         const char *name = button != PLR_PLAY ? NAMES[button]
                          : player_loading() ? "Starting\xe2\x80\xa6"
                          : playing ? "Pause" : "Play";
+        char sleepName[48];
+        // Running, the label says how long is left.
+        if (button == PLR_SLEEP && sleepMode) {
+          char left[24];
+          sleepText(left, sizeof left);
+          snprintf(sleepName, sizeof sleepName, "Sleep timer \xC2\xB7 %s", left);
+          name = sleepName;
+        }
         TxtLine label = txt_line(TXT_PLR_TIP, name, 255, 255, 255, 255);
         float lx = x0 + slot * step - label.w * 0.5f;
         float ly = cyButtons + PLR_BTN_D * 0.5f + PLR_BTN_TIP + (1.0f - f) * 4.0f;

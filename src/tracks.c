@@ -1081,6 +1081,7 @@ void tracks_open_at(int col) {
 }
 
 int tracks_is_open(void) { return is_open; }
+void tracks_close(void) { is_open = 0; }
 
 static void applySubtitle(int i) {
   int embedded = video_n_subtitle();

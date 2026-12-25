@@ -143,6 +143,23 @@ Useful while debugging: `errorCode 404xx` encodes the HTTP status the pipeline
 got, so `40401` is a 401 and `40403` is a 403/404. That is the difference
 between "the server refused us" and "the pipeline cannot play this".
 
+### A source that will not play
+
+A link that passes the check can still fail in the pipeline. When it does — an
+error nothing recovers from, or 45 s with no picture — the player moves to the
+next source by itself and carries on from the same place, up to three times
+(`retrySource`, `src/app.c`). A source picked by hand in the sheet that never
+opens is not replaced. `tests/playback_flow.sh` runs it over a fake pipeline;
+not yet watched on the C3.
+
+### Certificates
+
+Checked for the services that receive the person's own credentials (the account,
+Trakt, Simkl, the debrids, TMDB, mdbList) and for GitHub, against the root
+certificates shipped in `art/tls/`. Addons and media are not checked: some are
+served with chains that do not verify. A TV whose clock is wrong fails the check
+too; the log line says `certificate refused`.
+
 **Still unverified:** that a person sitting in front of the TV sees the picture,
 and that the cropped rectangle lands where it should. Nothing in this project
 can answer either from a terminal — the plane is invisible to `glReadPixels` and
