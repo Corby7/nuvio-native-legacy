@@ -18,6 +18,7 @@
 #define OPT_FOLLOWLOCATION     52
 #define OPT_SSL_VERIFYPEER     64
 #define OPT_SSL_VERIFYHOST     81
+#define OPT_CAINFO          10065
 #define OPT_USERAGENT       10018
 #define OPT_ACCEPT_ENCODING 10102
 #define OPT_NOSIGNAL          99
@@ -585,6 +586,91 @@ static char *net_download_internal(const char *url, int seconds, long *size,
   return net_download_internal2(url, seconds, size, header, NULL, cap);
 }
 
+// --- WHO THE SERVER IS -----------------------------------------------------------
+//
+// Certificates are checked for the services that are sent the person's OWN
+// credentials — the Nuvio account, Trakt, Simkl, the debrids, TMDB, mdbList — and
+// for GitHub, which update.c installs from. They were checked for nobody, so
+// anyone on the path could answer as one of them and read the token.
+//
+// NOT FOR ANYBODY ELSE. The addons are served by whatever host their author has,
+// some with chains that do not verify, and refusing them would refuse the
+// viewer's own sources.
+//
+// THE ROOTS COME WITH THE APP (art/tls/cacert.pem, Mozilla's list). The TV's own
+// bundle is fitted at the factory and only moves with a firmware update, and a
+// root missing from it would lock the person out of their account.
+static const char *const CHECKED[] = {
+  "api.trakt.tv", "api.simkl.com",
+  "api.real-debrid.com", "api.torbox.app", "www.premiumize.me",
+  "api.themoviedb.org", "api.mdblist.com",
+  "api.github.com", "github.com",
+};
+static char checkedMore[2][120];   // the account's server: known at build time only
+static char caFile[600];
+
+// The bare host: hostOf without a port or a "user:pass@" in front.
+static void bareHostOf(const char *url, char *dst, size_t size) {
+  char *at;
+  hostOf(url, dst, size);
+  if ((at = strrchr(dst, '@'))) memmove(dst, at + 1, strlen(at));
+  dst[strcspn(dst, ":")] = 0;
+}
+
+int net_checks_host(const char *url) {
+  char host[120];
+  size_t i;
+  if (!url || strncasecmp(url, "https://", 8)) return 0;
+  bareHostOf(url, host, sizeof host);
+  if (!host[0]) return 0;
+  for (i = 0; i < sizeof CHECKED / sizeof *CHECKED; i++)
+    if (!strcasecmp(host, CHECKED[i])) return 1;
+  for (i = 0; i < sizeof checkedMore / sizeof *checkedMore; i++)
+    if (checkedMore[i][0] && !strcasecmp(host, checkedMore[i])) return 1;
+  return 0;
+}
+
+void net_check_host(const char *url) {
+  char host[120];
+  size_t i;
+  if (!url || net_checks_host(url)) return;
+  bareHostOf(url, host, sizeof host);
+  for (i = 0; host[0] && i < sizeof checkedMore / sizeof *checkedMore; i++)
+    if (!checkedMore[i][0]) {
+      snprintf(checkedMore[i], sizeof checkedMore[i], "%s", host);
+      return;
+    }
+}
+
+void net_ca_file(const char *path) {
+  FILE *f = path ? fopen(path, "r") : NULL;
+  caFile[0] = 0;
+  if (!f) { printf("[net] no root certificates in the package; using the system's\n"); return; }
+  fclose(f);
+  snprintf(caFile, sizeof caFile, "%s", path);
+}
+
+static void tlsUnchecked(void *c) {
+  curl_setopt(c, OPT_SSL_VERIFYPEER, (long)0);
+  curl_setopt(c, OPT_SSL_VERIFYHOST, (long)0);
+}
+
+// The handle is reset before every loan (handleTake), so what is set here never
+// reaches the next request. A connection opened unchecked is not reused for a
+// checked request either: libcurl compares these options before it reuses one.
+static void tlsOptions(void *c, const char *url) {
+  if (!net_checks_host(url)) { tlsUnchecked(c); return; }
+  curl_setopt(c, OPT_SSL_VERIFYPEER, (long)1);
+  curl_setopt(c, OPT_SSL_VERIFYHOST, (long)2);
+  if (caFile[0]) curl_setopt(c, OPT_CAINFO, caFile);
+}
+
+// 60 = CURLE_PEER_FAILED_VERIFICATION, 77 = CURLE_SSL_CACERT_BADFILE.
+static const char *tlsWhy(int r) {
+  return r == 60 ? " (certificate refused; a wrong clock on the TV does this too)"
+       : r == 77 ? " (root certificates unreadable)" : "";
+}
+
 // Whether this thread's last download ran out of time — see net_timed_out.
 static __thread int timedOut;
 int net_timed_out(void) { return timedOut; }
@@ -616,12 +702,7 @@ static char *net_download_internal2(const char *url, int seconds, long *size,
   // The app runs with threads; without NOSIGNAL libcurl uses alarms for the DNS
   // timeout and can bring the whole process down from a secondary thread.
   curl_setopt(c, OPT_NOSIGNAL, (long)1);
-  // The addons are served by hosts with chains this 2019 device does not know;
-  // its CA bundle is factory-fitted and does not update. Verifying would refuse
-  // the owner's legitimate sources. The content is public media and the choice
-  // is written down here deliberately.
-  curl_setopt(c, OPT_SSL_VERIFYPEER, (long)0);
-  curl_setopt(c, OPT_SSL_VERIFYHOST, (long)0);
+  tlsOptions(c, url);
   curl_setopt(c, OPT_USERAGENT, "Nuvio/1.0 (webOS)");
   curl_setopt(c, OPT_ACCEPT_ENCODING, "");   // "" = all the ones the lib supports
   if (header && slist_append) {
@@ -680,7 +761,8 @@ static char *net_download_internal2(const char *url, int seconds, long *size,
   // index lives in — throwing them away made every read of that index fail.
   if (r == 18 && b.cap > 0 && b.n > 0) r = 0;
   if (r != 0) { char safe[120]; free(b.p);
-    printf("[net] failure %d on %s\n", r, net_url_public(url, safe, sizeof safe));
+    printf("[net] failure %d on %s%s\n", r, net_url_public(url, safe, sizeof safe),
+           tlsWhy(r));
     return NULL; }
   if (size) *size = (long)b.n;
   return b.p;
@@ -702,8 +784,7 @@ int net_url_final(const char *url, int seconds, char *dst, unsigned size) {
   curl_setopt(c, OPT_TIMEOUT, (long)(seconds > 0 ? seconds : 20));
   curl_setopt(c, OPT_CONNECTTIMEOUT, CONNECT_SECONDS);
   curl_setopt(c, OPT_NOSIGNAL, (long)1);
-  curl_setopt(c, OPT_SSL_VERIFYPEER, (long)0);
-  curl_setopt(c, OPT_SSL_VERIFYHOST, (long)0);
+  tlsUnchecked(c);
   curl_setopt(c, OPT_USERAGENT, "Nuvio/1.0 (webOS)");
   // A tiny piece instead of a HEAD: several debrid servers answer HEAD with 405
   // or lie in the redirect, but do honour Range.
@@ -743,8 +824,7 @@ int net_stream(const char *url, const char *const *header, int headOnly,
   curl_setopt(c, OPT_LOW_SPEED_LIMIT, (long)1);
   curl_setopt(c, OPT_LOW_SPEED_TIME, (long)60);
   curl_setopt(c, OPT_NOSIGNAL, (long)1);
-  curl_setopt(c, OPT_SSL_VERIFYPEER, (long)0);
-  curl_setopt(c, OPT_SSL_VERIFYHOST, (long)0);
+  tlsUnchecked(c);
   curl_setopt(c, OPT_USERAGENT, "Nuvio/1.0 (webOS)");
   // NO OPT_ACCEPT_ENCODING, unlike every other call here: the bytes are relayed
   // as they are, next to the upstream's Content-Length and Content-Range, and a
@@ -798,8 +878,7 @@ static char *sendBody(const char *method, const char *url, int seconds,
   curl_setopt(c, OPT_TIMEOUT, (long)(seconds > 0 ? seconds : 20));
   curl_setopt(c, OPT_CONNECTTIMEOUT, CONNECT_SECONDS);
   curl_setopt(c, OPT_NOSIGNAL, (long)1);
-  curl_setopt(c, OPT_SSL_VERIFYPEER, (long)0);
-  curl_setopt(c, OPT_SSL_VERIFYHOST, (long)0);
+  tlsOptions(c, url);
   curl_setopt(c, OPT_USERAGENT, "Nuvio/1.0 (webOS)");
   if (method) {
     curl_setopt(c, OPT_CUSTOMREQUEST, method);
@@ -833,6 +912,13 @@ static char *sendBody(const char *method, const char *url, int seconds,
   // A TRANSPORT failure (r != 0) is still NULL — there was no response at all.
   // The body of a 4xx, by contrast, IS returned: it is where PostgREST explains
   // what was missing.
-  if (r != 0) { free(b.p); return NULL; }
+  if (r != 0) {
+    // Said out loud when it is the certificate: to the caller it is the same NULL
+    // as no network, and on screen the two look alike.
+    if (tlsWhy(r)[0]) { char safe[120];
+      printf("[net] failure %d on %s%s\n", r, net_url_public(url, safe, sizeof safe),
+             tlsWhy(r));
+      fflush(stdout); }
+    free(b.p); return NULL; }
   return b.p ? b.p : strdup("");
 }
