@@ -1,0 +1,4 @@
+<!-- The player's Sleep timer button: Phosphor's moon in BOLD (a 24-unit stroke on
+     a 256 grid), the weight of every glyph on the transport row.
+     THE ALPHA IS THE GLYPH: rsvg-convert with no background flag. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"><path d="M108.11 28.11A96.09 96.09 0 0 0 227.89 147.89A96 96 0 1 1 108.11 28.11Z"/></svg>

@@ -89,6 +89,52 @@ static int preferred = -1;
 
 void stream_prefer(int i) { preferred = i >= 0 && i < n ? i : -1; }
 
+// The sources that would not play (streams.h). BY IDENTITY, not by index: the list
+// may be fetched again or grow between the failure and the next walk. The link
+// always; and, for one that never opened, the file behind it — a torrent's hash and
+// file, or the addon's name for it and its size.
+#define FAILED_MAX 8
+static struct { int file; char *url, *name, hash[48]; int fileIdx; long sizeMB; } failed[FAILED_MAX];
+static int nFailed;
+
+static int hasFailed(const Stream *s) {
+  int i;
+  for (i = 0; i < nFailed; i++) {
+    if (failed[i].url && s->url[0] && !strcmp(failed[i].url, s->url)) return 1;
+    if (!failed[i].file) continue;
+    if (failed[i].hash[0]) {
+      if (!strcmp(failed[i].hash, s->infoHash) && failed[i].fileIdx == s->fileIdx) return 1;
+    } else if (failed[i].name && failed[i].name[0] && !strcmp(failed[i].name, s->file) &&
+               failed[i].sizeMB == s->sizeMB) return 1;
+  }
+  return 0;
+}
+
+void stream_mark_failed(int i, int played) {
+  pthread_mutex_lock(&seeLock);
+  if (i >= 0 && i < n && nFailed < FAILED_MAX && !hasFailed(&list[i])) {
+    failed[nFailed].file = !played;
+    failed[nFailed].url = strdup(list[i].url);
+    failed[nFailed].name = strdup(list[i].file);
+    snprintf(failed[nFailed].hash, sizeof failed[nFailed].hash, "%s", list[i].infoHash);
+    failed[nFailed].fileIdx = list[i].fileIdx;
+    failed[nFailed].sizeMB = list[i].sizeMB;
+    nFailed++;
+  }
+  pthread_mutex_unlock(&seeLock);
+}
+
+void stream_failed_clear(void) {
+  if (!nFailed) return;
+  pthread_mutex_lock(&seeLock);
+  while (nFailed > 0) {
+    nFailed--;
+    free(failed[nFailed].url); free(failed[nFailed].name);
+    failed[nFailed].url = failed[nFailed].name = NULL;
+  }
+  pthread_mutex_unlock(&seeLock);
+}
+
 // --- THE DURATION PROBE --------------------------------------------------------
 //
 // Each file's own length, read off its Matroska header (mkv_head: one ranged
@@ -492,9 +538,9 @@ static int verify(const int *used, int nu, int season, int episode) {
 
 // The rows the automatic walk checks, in the order it reads them: the
 // remembered one first, then the best `attempts` by score. Returns how many went
-// into `used`, which has room for attempts + 1.
+// into `used`, which has room for attempts + 1. Under seeLock.
 static int candidates(int attempts, int *used) {
-  int nu = 0;
+  int nu = 0, first;
   int total = stream_n();
   if (total < 1) return 0;
   if (attempts < 1) attempts = 1;
@@ -505,17 +551,18 @@ static int candidates(int attempts, int *used) {
   // the best `attempts` by score might never reach it. It goes in as a
   // CANDIDATE, not a decision: it is checked like the others, and when it does
   // not resolve the score order carries on right behind it.
-  if (preferred >= 0 && preferred < total) used[nu++] = preferred;
+  first = preferred >= 0 && preferred < total && !hasFailed(&list[preferred]);
+  if (first) used[nu++] = preferred;
 
   // Then the best `attempts` ones, IN SCORE ORDER — the same order the serial
   // loop walked.
-  while (nu < attempts + (preferred >= 0 && preferred < total)) {
+  while (nu < attempts + first) {
     int best = -1, i, j;
     long largerP = 0;
     for (i = 0; i < total; i++) {
       int watched = 0;
       for (j = 0; j < nu; j++) if (used[j] == i) { watched = 1; break; }
-      if (watched) continue;
+      if (watched || hasFailed(&list[i])) continue;
       { long p = points(&list[i]);
         if (best < 0 || p > largerP ||
             (p == largerP && list[i].order < list[best].order)) { best = i; largerP = p; } }
@@ -532,7 +579,9 @@ int stream_first_good(int attempts, int season, int episode) {
   if (stream_n() < 1) return -1;
   used = calloc((size_t)(attempts < 1 ? 1 : attempts) + 1, sizeof *used);
   if (!used) return -1;
+  pthread_mutex_lock(&seeLock);
   nu = candidates(attempts, used);
+  pthread_mutex_unlock(&seeLock);
   if (nu < 1) { free(used); return -1; }
 
   mark("source: check start");
@@ -827,6 +876,7 @@ int stream_will_play(void) {
   return stream_automatic();
 }
 int stream_sheet_is_open(void) { return is_open; }
+void stream_sheet_close(void) { is_open = 0; }
 // Cut to 0 below 1%, as episodes_shown and tracks_shown are. The spring only
 // approaches 0 and in float it can park on a denormal for good: the Up next
 // countdown holds while this is above 0, so once Sources had been opened the

@@ -124,6 +124,16 @@ int net_stream(const char *url, const char *const *headers, int headOnly,
 // first. Calling it more than once costs nothing.
 void net_prepare(void);
 
+// CERTIFICATES ARE CHECKED for the services that receive the person's own
+// credentials, and only for those (the list and the reasons are in net.c).
+// net_ca_file names the root certificates to check against, and net_check_host
+// adds the host of `url` to the list — the account's server, which is only known
+// at build time. Both once, at startup, before any request.
+void net_ca_file(const char *path);
+void net_check_host(const char *url);
+// 1 when a request to `url` has its certificate checked.
+int  net_checks_host(const char *url);
+
 // SAY SO WHEN A REQUEST COMES BACK 401.
 //
 // WHY THE NETWORK LAYER ANNOUNCES IT. An expired Trakt token used to reach the

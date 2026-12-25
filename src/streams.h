@@ -182,6 +182,17 @@ unsigned stream_list_gen(void);
 // into the previous list would point at some other source of the next episode.
 void stream_prefer(int index);
 
+// A SOURCE THAT WOULD NOT PLAY: left out of every automatic walk until
+// stream_failed_clear. The link check cannot catch these — the address answers,
+// and it is the TV's pipeline that cannot open or keep playing what it leads to.
+// The sheet still lists the row, and a pick by hand still plays it.
+//
+// `played`: it had been playing. Then it is the LINK that is left out, and a fresh
+// one to the same file may be tried — an expired link is the usual way to stop
+// mid-film. One that never opened is left out as a FILE, whatever its address.
+void stream_mark_failed(int index, int played);
+void stream_failed_clear(void);
+
 // --- the version (the cut) ---------------------------------------------------
 //
 // THE CUT IS A PREFERENCE, NEVER A GUESS. A title with sources in more than one
@@ -206,6 +217,7 @@ int  stream_will_play(void);
 
 // --- source sheet (the list that rises over the player/detail screen) ---
 void stream_sheet_open(void);
+void stream_sheet_close(void);   // as Back would
 // A version tab chosen in the sheet (Sources tabs: Versions), once: "STANDARD",
 // a cut's word, or "" for All.
 int stream_sheet_chose_version(char *out, int size);

@@ -795,6 +795,9 @@ int main(int argc, char **argv) {
 
   // BEFORE tex_start and app_start, which are what create the network threads.
   net_prepare();
+  { char ca[600];
+    snprintf(ca, sizeof ca, "%s/tls/cacert.pem", dirArt);
+    net_ca_file(ca); }
   mark("gfx_start");
   if (!gfx_start()) return 1;
   mark("gfx_start done");
@@ -826,6 +829,8 @@ int main(int argc, char **argv) {
   // and opening on login, and to decide it needs to know whether there is a stored
   // session.
   cloud_configure(dirArt);
+  net_check_host(cloud_url());
+  net_check_host(cloud_base_login());
   session_start();
   profiles_load_active();
   // Links made ON THIS TV. It comes before trakt_load (which reads the package's

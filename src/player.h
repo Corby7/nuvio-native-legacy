@@ -26,6 +26,20 @@ void player_set_episode(int season, int episode);
 // from the item, so the file opens at 0. Call it after player_set_episode, which
 // is what sets that position.
 void player_start_over(void);
+// RESUME AT `pct` of the length, whatever the item says. After player_set_episode,
+// for the same reason.
+void player_resume_at(float pct);
+// THE SOURCE WOULD NOT PLAY and another one should be tried: 1 once, with the place
+// to carry on from (a share of the length) in *pct and whether it had been playing
+// in *played. Never for a trailer.
+int  player_requested_retry(float *pct, int *played);
+// The source about to play was picked in the sheet. If it never opens the player
+// says so and stops there: the viewer chose it, and replacing it unasked would
+// play something else in its place. After player_set_episode.
+void player_source_by_hand(void);
+// Somebody pressed something: starts the "Still watching?" count over. app.c calls
+// it for every key, because the sheets over the player take theirs before it does.
+void player_attended(void);
 void player_episode_current(int *season, int *episode);
 int player_index(void);
 const char *player_line_episode(void);
