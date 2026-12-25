@@ -120,15 +120,13 @@ void sync_soon(void);
 // to erase for real.
 void sync_forget_user(void);
 
-// Makes the NEXT cycle reapply the settings that came from the account. Call it
-// on sign-in and on switching profile.
+// Makes the NEXT cycle apply the account's settings WHOLE, over whatever this TV
+// has. Call it on sign-in and on a profile's first time here.
 //
-// Why not apply on EVERY cycle: the native app reads the profile's settings but
-// does not write them back. Always reapplying would undo, on the next pass,
-// anything the person changed on the TV itself — they would touch an option and
-// watch it revert on its own. Applying only on the first pass after signing in
-// (or switching profile), the account sets the starting point and the local
-// change holds for the rest of the session.
+// The first cycle of every start reads them too, but only takes what the account
+// has changed since it was last read (settings_apply_blob): the native app does
+// not write its settings back, so applying them whole each time undid anything
+// changed on the TV itself.
 void sync_reapply_settings(void);
 
 // A profile was chosen on the picker. Rebuilds the home from that profile's own

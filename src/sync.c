@@ -99,8 +99,9 @@ static int nPushedMark;
 static int cWatched, cLib, cCollections, hasSettingsProfile, hasCatHome;
 
 // The profile's settings blob, raw, waiting to be applied on the main thread.
-// `applySettings` starts on: at boot there is no local change to preserve, and
-// that is when the account has to be in charge.
+// `applySettings` starts on: every start reads the account once, to pick up what
+// was changed elsewhere. What was changed on this TV survives it, because
+// settings_apply_blob only takes values the account has not said before.
 //
 // ALLOCATED, and not a fixed array. MEASURED on the TV with a real account: the
 // blob did not fit in 4096 bytes and the app refused to apply it — the refusal
@@ -1540,7 +1541,7 @@ void sync_push_tracker(const char *tracker, const char *access, const char *refr
   free(r);
 }
 
-void sync_reapply_settings(void) { applySettings = 1; }
+void sync_reapply_settings(void) { applySettings = 1; settings_account_forget(); }
 
 void sync_forget_user(void) {
   // The order matters little, but the SET does: every line here corresponds to
@@ -1554,6 +1555,8 @@ void sync_forget_user(void) {
   debrid_forget();
   // Which source someone picks, with which audio, is as personal as their list.
   sourcepref_forget();
+  // What the account last said about the settings: the next one starts unheard.
+  settings_account_forget_all();
   // Every profile's file: profiles_forget above has already reset the active one.
   { char name[64]; int p;
     for (p = 1; p <= ACCOUNT_PROFILE_MAX; p++)

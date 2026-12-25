@@ -83,7 +83,7 @@ typedef enum {
   // Playback
   SETTING_QUALITY, SETTING_DV, SETTING_ATMOS,
   SETTING_AUDIO_LANG, SETTING_AUDIO_ANIME, SETTING_SUBS, SETTING_SUBS_FORCED,
-  SETTING_NEXT_AUTOPLAY, SETTING_NEXT_COUNTDOWN, SETTING_NEXT_MODE, SETTING_NEXT_SECONDS,
+  SETTING_NEXT_AUTOPLAY, SETTING_NEXT_COUNTDOWN, SETTING_STILL, SETTING_NEXT_MODE, SETTING_NEXT_SECONDS,
   SETTING_NEXT_PERCENT,
   SETTING_SEEK_COLOR, SETTING_PAUSE_DELAY, SETTING_SRC_TABS,
   // IPTV
@@ -250,6 +250,8 @@ static const Option OPTIONS[SETTING_N] = {
   [SETTING_SEEK_COLOR] = ESC("Seek bar colour",            V_SEEK, 7),
   [SETTING_NEXT_AUTOPLAY] = ESC("Autoplay next episode",      V_ON, 2),
   [SETTING_NEXT_COUNTDOWN] = NUM("Next episode countdown",     5, 30, 5, " s"),
+  // 0 is Off, like the pause overlay's row.
+  [SETTING_STILL] = NUM("Ask \"Still watching?\" after", 0, 10, 1, " episodes"),
   [SETTING_NEXT_MODE] = ESC("Up next appears",            V_NEXT_MODE, 2),
   [SETTING_NEXT_SECONDS] = NUM("Up next before the end",     0, 210, 30, " s"),
   [SETTING_NEXT_PERCENT] = NUM("Up next at",                 90, 100, 1, "%"),
@@ -381,6 +383,7 @@ static const char *KEY[] = {
   [SETTING_NEXT_AUTOPLAY] = "nextEpisodeAutoplay",
   // Local to this port as well: how long the Up next card waits before it plays.
   [SETTING_NEXT_COUNTDOWN] = "nextEpisodeCountdownSeconds",
+  [SETTING_STILL] = "stillWatchingEpisodes",
   // nextEpisodeThresholdMode / ...MinutesBeforeEnd / ...Percent, in this port's
   // units: an index, seconds and whole percent.
   [SETTING_NEXT_MODE] = "nextEpisodeTriggerMode", [SETTING_NEXT_SECONDS] = "nextEpisodeSecondsBeforeEnd", [SETTING_NEXT_PERCENT] = "nextEpisodePercentWatched",
@@ -462,7 +465,7 @@ typedef char checked_one_key_per_option[
 // panel says about a section before it is opened. `group` starts a new group
 // header on the list of sections; NULL continues the one above.
 static const struct { const char *group, *title; int start, n; const char *blurb; } SECTIONS[] = {
-  { "Playback", "Playback",          SETTING_QUALITY,              15,
+  { "Playback", "Playback",          SETTING_QUALITY,              16,
     "Quality, Dolby formats, languages, subtitles, what happens at the end of an episode and the player's controls." },
   { "IPTV", "IPTV",                  SETTING_LIVE_ON,              4,
     "Live TV on or off, the IPTV source and its extra TV guides, and Live TV's pause buffer and preview while browsing." },
@@ -515,6 +518,7 @@ static int value[SETTING_N] = {
   [SETTING_SEEK_COLOR] = SEEK_BRAND,       /* seek bar colour: Nuvio, the logo's ramp */
   [SETTING_NEXT_AUTOPLAY] = 0,                /* autoplay next episode: on */
   [SETTING_NEXT_COUNTDOWN] = 15,               /* next episode countdown: 15 s */
+  [SETTING_STILL] = 3,                      /* still watching: after 3 episodes on their own */
   [SETTING_NEXT_MODE] = 0,                /* up next appears: before the end (the web's default) */
   [SETTING_NEXT_SECONDS] = 120,              /* up next lead: 2 min, the web's default and the old fixed value */
   [SETTING_NEXT_PERCENT] = 99,               /* up next share: 99% (the web's default) */
@@ -679,6 +683,7 @@ double settings_next_lead(double durationSeg) {
   return (double)value[SETTING_NEXT_SECONDS];
 }
 int settings_next_countdown(void)    { return value[SETTING_NEXT_COUNTDOWN]; }
+int settings_still_watching(void)    { return value[SETTING_STILL]; }
 int settings_pause_overlay_ms(void)  { return value[SETTING_PAUSE_DELAY] * 1000; }
 int settings_source_tabs_versions(void) { return value[SETTING_SRC_TABS] == 1; }
 static void save(void);
@@ -929,12 +934,73 @@ static int readFile(const char *path) {
   return 1;
 }
 
+// WHAT THE ACCOUNT LAST SAID, per profile, beside the settings file: the same
+// "key value" lines, holding the account's value and never the TV's. The account's
+// blob is applied on every start, and the TV does not send its changes back (see
+// WHERE IT WRITES in sync.h), so without a memory of what the account had already
+// said, every start undid what had been changed here. With it, a value counts as
+// news only when it differs from the last one seen (settings_apply_blob).
+//
+// THREE STATES, and they are different: no file at all is a TV that ran a version
+// from before this one, whose own values stand; a file without a key is an account
+// not heard yet, whose value is applied; a key is the value to compare against.
+static void accountForget(int profile) {
+  char path[600];
+  FILE *f;
+  if (!dirSettings[0]) return;
+  settingsPath(path, sizeof path, profile, "account");
+  f = fopen(path, "w");
+  if (f) fclose(f);
+}
+
+// Fills `seen` (1 where the key was found) and `val`; 0 when there is no file.
+static int accountRead(int *seen, int *val) {
+  char path[600], line[96], key[64];
+  FILE *f;
+  int i, v;
+  memset(seen, 0, SETTING_N * sizeof *seen);
+  if (!dirSettings[0]) return 1;   // nowhere to remember anything: apply it all
+  settingsPath(path, sizeof path, settingsProfile, "account");
+  f = fopen(path, "r");
+  if (!f) return 0;
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%63s %d", key, &v) != 2) continue;
+    for (i = 0; i < SETTING_N; i++)
+      if (KEY[i] && !strcmp(KEY[i], key)) { seen[i] = 1; val[i] = v; break; }
+  }
+  fclose(f);
+  return 1;
+}
+
+static void accountWrite(const int *seen, const int *val) {
+  char path[600], tmp[600];
+  FILE *f;
+  int i;
+  if (!dirSettings[0]) return;
+  settingsPath(path, sizeof path, settingsProfile, "account");
+  settingsPath(tmp, sizeof tmp, settingsProfile, "account-tmp");
+  f = fopen(tmp, "w");
+  if (!f) return;
+  for (i = 0; i < SETTING_N; i++)
+    if (seen[i]) fprintf(f, "%s %d\n", KEY[i], val[i]);
+  fclose(f);
+  rename(tmp, path);
+}
+
+void settings_account_forget(void) { accountForget(settingsProfile); }
+
+void settings_account_forget_all(void) {
+  int p;
+  for (p = 1; p <= ACCOUNT_PROFILE_MAX; p++) accountForget(p);
+}
+
 static void loadProfile(void) {
   char path[600];
   memcpy(value, defaults, sizeof value);
   uiResReads();
   settingsPath(path, sizeof path, settingsProfile, "txt");
   profileFresh = !readFile(path);
+  if (profileFresh) accountForget(settingsProfile);
   if (!profileFresh || settingsProfile <= 1) return;
   // A PROFILE'S FIRST TIME ON THIS TV starts from profile 1's settings — the
   // owner's choice: the TV already set up the way the household uses it, not
@@ -987,8 +1053,10 @@ static void save(void) {
 
 int settings_apply_blob(const char *json) {
   const char *end;
-  int i, changed = 0, recognized = 0;
+  int i, changed = 0, recognized = 0, kept = 0;
+  int seen[SETTING_N], said[SETTING_N], known;
   if (!json || !*json) return 0;
+  known = accountRead(seen, said);
   end = json + strlen(json);
 
   for (i = 0; i < SETTING_N; i++) {
@@ -1054,17 +1122,27 @@ int settings_apply_blob(const char *json) {
     }
 
     recognized++;
+    // A choice this row does not have: limits() would answer the TV's own value,
+    // which is not what the account said.
+    if (OPTIONS[i].kind == OP_CHOICE && (new < 0 || new >= OPTIONS[i].n)) continue;
     new = limits(i, new);
-    if (new != value[i]) { value[i] = new; changed++; }
+    // OLD NEWS: the account says what it said last time, so a difference is a
+    // change made on this TV, and it stands (see accountRead).
+    { int old = known ? seen[i] && said[i] == new : 1;
+      seen[i] = 1; said[i] = new;
+      if (new == value[i]) continue;
+      if (old) { kept++; continue; } }
+    value[i] = new; changed++;
   }
+  accountWrite(seen, said);
 
   if (changed) save();   // what came from the account has to survive a restart
   // ALWAYS log it, zero included. "No line in the log" has two opposite readings —
   // the blob was not applied, or it was applied and everything was already the
   // same — and without the number there is no way to tell which. That was exactly
   // the doubt left over from the first check on the TV.
-  printf("[settings] account blob: %d key(s) recognised, %d changed\n",
-         recognized, changed);
+  printf("[settings] account blob: %d key(s) recognised, %d changed, %d kept as set on this TV\n",
+         recognized, changed, kept);
   return changed;
 }
 
@@ -1178,7 +1256,7 @@ static int inactive(int op) {
     case SETTING_DEPTH_POSTERS: case SETTING_DEPTH_CW: case SETTING_DEPTH_EPS:
     case SETTING_DEPTH_CAST: case SETTING_DEPTH_TRAILERS:
       return !settings_depth();
-    case SETTING_NEXT_COUNTDOWN: return !settings_next_autoplay();
+    case SETTING_NEXT_COUNTDOWN: case SETTING_STILL: return !settings_next_autoplay();
     case SETTING_NEXT_SECONDS:   return value[SETTING_NEXT_MODE] != 0;
     case SETTING_NEXT_PERCENT:   return value[SETTING_NEXT_MODE] != 1;
     default: return 0;
@@ -1320,6 +1398,7 @@ static const char *helpOption(int op) {
     if (op == SETTING_EXPAND_DELAY) return "Turn on Expand poster on focus to adjust the delay.";
     if (op == SETTING_FOCUS_GLOW_A) return "Turn on Focus glow to adjust its strength.";
     if (op == SETTING_NEXT_COUNTDOWN) return "Turn on Autoplay next episode to set the countdown.";
+    if (op == SETTING_STILL) return "Turn on Autoplay next episode to use this.";
     if (op == SETTING_NEXT_SECONDS) return "Set Up next appears to Before the end to use this.";
     if (op == SETTING_NEXT_PERCENT) return "Set Up next appears to Percentage watched to use this.";
     return "Turn on Depth effect to customise this detail.";
@@ -1353,6 +1432,7 @@ static const char *helpOption(int op) {
     case SETTING_ROW_SCROLL: return "First slot moves every row so the focused card sits at its start, and the rest slide sideways. Minimal scrolls only when the card would leave the screen.";
     case SETTING_SEEK_COLOR: return "The colour of the player's progress bar and its playhead. Nuvio runs the logo's colours along it.";
     case SETTING_NEXT_COUNTDOWN: return "How long the Up next card waits before it plays the next episode.";
+    case SETTING_STILL: return "After this many episodes in a row without a button press, the next one waits for you instead of playing by itself.";
     case SETTING_AUDIO_LANG: return "The audio track to switch to when the file has one in this language. File default keeps the file's own choice.";
     case SETTING_AUDIO_ANIME: return "The same, for anime only: Japanese animation, or a title from an anime catalogue. Same as Audio language follows the row above.";
     case SETTING_SUBS: return "The subtitle turned on when a title starts: the file's own track first, then an addon's. Addon subtitles are only listed in English and this language, so pick yours here.";
@@ -1888,7 +1968,8 @@ static const char *textValue(int op) {
   const Option *o = &OPTIONS[op];
   if (o->kind == OP_READ || o->kind == OP_ACTION) return textRead(op);
   if (o->kind == OP_NUMBER) {
-    if (op == SETTING_PAUSE_DELAY && value[op] == 0) return "Off";
+    if ((op == SETTING_PAUSE_DELAY || op == SETTING_STILL) && value[op] == 0) return "Off";
+    if (op == SETTING_STILL && value[op] == 1) return "1 episode";
     if (op == SETTING_HERO_TRAILER_SIZE && value[op] <= TRAILER_SAME) return "Same as backdrop";
     if (op == SETTING_HERO_TRAILER_DELAY) {
       snprintf(buf, sizeof buf, "%d.%d s", value[op] / 10, value[op] % 10);
@@ -1914,7 +1995,7 @@ static const char *needsOf(int op) {
     case SETTING_CW_LOGO:        return settings_cw_on() ? "Card or Wide style" : "Continue watching";
     case SETTING_EXPAND_DELAY:   return "Expand poster";
     case SETTING_FOCUS_GLOW_A:   return "Focus glow";
-    case SETTING_NEXT_COUNTDOWN: return "Autoplay";
+    case SETTING_NEXT_COUNTDOWN: case SETTING_STILL: return "Autoplay";
     case SETTING_NEXT_SECONDS:   return "Before the end";
     case SETTING_NEXT_PERCENT:   return "Percentage watched";
     default:
@@ -2257,7 +2338,7 @@ static int highlightOf(void) {
   switch (focusOp) {
     case SETTING_SUBS: case SETTING_SUBS_FORCED: return HL_SUBS;
     case SETTING_SEEK_COLOR: return HL_SEEK;
-    case SETTING_NEXT_AUTOPLAY: case SETTING_NEXT_COUNTDOWN: case SETTING_NEXT_MODE:
+    case SETTING_NEXT_AUTOPLAY: case SETTING_NEXT_COUNTDOWN: case SETTING_STILL: case SETTING_NEXT_MODE:
     case SETTING_NEXT_SECONDS: case SETTING_NEXT_PERCENT: return HL_NEXT;
     case SETTING_HERO_FULL: case SETTING_HERO_AREA: case SETTING_HERO_BAND: return HL_BACKDROP;
     case SETTING_HERO_TRAILER_SIZE: return HL_TRAILER;
@@ -2842,7 +2923,7 @@ static void drawRange(int op, float x, float y, float w) {
   if (t > 0.004f) gfx_color((GfxRect){ x, y + 6.0f, w * t, 6.0f }, 0.5f, 0.93f, 0.93f, 0.94f, 1.0f);
   gfx_color((GfxRect){ x + w * t - d * 0.5f, y + 9.0f - d * 0.5f, d, d }, 0.5f, 0.97f, 0.97f, 0.98f, 1.0f);
   snprintf(lo, sizeof lo, "%d%s", o->min, o->suffix ? o->suffix : "");
-  if (op == SETTING_PAUSE_DELAY) snprintf(lo, sizeof lo, "Off");
+  if (op == SETTING_PAUSE_DELAY || op == SETTING_STILL) snprintf(lo, sizeof lo, "Off");
   if (op == SETTING_HERO_TRAILER_SIZE) snprintf(lo, sizeof lo, "Backdrop");
   snprintf(hi, sizeof hi, "%d%s", o->max, o->suffix ? o->suffix : "");
   if (op == SETTING_HERO_TRAILER_DELAY) {

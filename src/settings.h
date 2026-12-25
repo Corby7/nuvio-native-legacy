@@ -99,6 +99,9 @@ void settings_seek_color(float *r, float *g, float *b);
 int settings_seek_brand(void);
 // Seconds the Up next card counts down before it plays the next episode.
 int settings_next_countdown(void);
+// How many episodes may play in a row without a button press before autoplay
+// stops and asks "Still watching?"; 0 never asks.
+int settings_still_watching(void);
 // How long playback sits paused with no input before the pause overlay rises, in
 // ms; 0 = the overlay is off.
 int settings_pause_overlay_ms(void);
@@ -230,6 +233,15 @@ float settings_radius_poster_px(void);   // radius in px (dp x 2)
 // A key missing from the blob does NOT touch the option, and neither does a
 // text value this app does not recognise: substituting a default would be
 // inventing a choice the user never made.
+//
+// AND A VALUE THE ACCOUNT HAS ALREADY SAID IS NOT NEWS. What it last said is kept
+// per profile (settings.account), and only a value that differs from it is taken:
+// the blob is read on every start, and a change made on this TV has to survive it.
 int settings_apply_blob(const char *json);
+// Forgets what the account last said, so the next blob is applied whole: for the
+// active profile (signing in, a profile's first time here) and for every one
+// (signing out).
+void settings_account_forget(void);
+void settings_account_forget_all(void);
 
 #endif
