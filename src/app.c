@@ -296,7 +296,14 @@ static void idOfTarget(const CatItem *ci, char *dst, size_t n) {
 #define NV_SCREEN_KEEP_MS 300000u
 static Uint32 leftAt[SCREEN_LIVE + 1];
 static int leftProfile[SCREEN_LIVE + 1];
+// THE FIRST FRAME OF THE SCREEN BEING SWAPPED TO HAS ALL ITS TEXT (text.h). A
+// visit to Settings asks for more lines than the text cache holds, so the home's
+// are gone by the time Back returns to it, and at two a frame its titles filled
+// in one after another. The swap is a cut with nothing moving, so one longer
+// frame there does not show.
+static int arriving;
 static void leaveScreen(void) {
+  arriving = 1;
   leftAt[screen] = SDL_GetTicks();
   if (!leftAt[screen]) leftAt[screen] = 1;
   leftProfile[screen] = profiles_active();
@@ -1186,6 +1193,7 @@ void app_draw(Uint32 now) {
   Owner owner = keyOwner();
   if (screen == SCREEN_LOGIN)          { login_draw(now);     return; }
   if (screen == SCREEN_CHOICE_PROFILE) { profilesel_draw(now); return; }
+  if (arriving) { txt_unbudgeted(); arriving = 0; }
 
   // A real empty state, instead of a black screen that looks like a hang.
   // Also while the catalogue is EMPTY: on a first run there is no cache and no
